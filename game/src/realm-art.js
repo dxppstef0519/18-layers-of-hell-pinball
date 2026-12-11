@@ -19,7 +19,7 @@ const REALM_BACKDROP_FILES = [
 // bosses' world instead of pasted on top of it.
 const SKULL_FILES = { cold: 'assets/skull-e.webp', hot: 'assets/skull-e-hot.webp' };
 // Eye-flare anchor (fraction of drawn size from centre).
-const SKULL_EYES = { dx: 0.18, dy: 0.05 };
+const SKULL_EYES = { dx: 0.155, dy: -0.045 }; // v21 volumetric skull sprite
 
 /** Preload backdrops and skulls; `ready` resolves when all have decoded. */
 export function loadRealmArt() {
@@ -144,11 +144,11 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
   ctx.restore();
   if (img && img.complete && img.naturalWidth > 0) {
     // ~65% of the v12 visual size: bumpers, not billboards.
-    const size = (hot ? 88 : 82) * (1 + flash * 0.09);
+    const size = (hot ? 100 : 94) * (1 + flash * 0.09); // v21: taller skull, hero size
     // v18 housing: the skull is mounted in a cast bronze bumper ring —
     // contact shadow, bevelled metal base with rivets, dark socket disc —
     // so it reads as physical table furniture, not a pasted sticker.
-    const ringR = size * 0.47;
+    const ringR = size * 0.42;
     ctx.save();
     // Contact shadow thrown down-right, away from the backglass light.
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
@@ -210,18 +210,18 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
     }
     ctx.restore();
     ctx.save();
-    ctx.translate(x, y - 6);
+    ctx.translate(x, y - 10);
     ctx.rotate([-0.05, 0.015, 0.06][index % 3]);
     if (index === 1) ctx.scale(-1, 1); // mirrored middle skull
     // Graded to the table's pulled-back palette, seated in the ring.
-    ctx.filter = 'saturate(0.92) contrast(1.04) brightness(0.99)';
+    ctx.filter = 'saturate(1.05) contrast(1.05) brightness(1.14)'; // v21: sprite is dark, lift it
     ctx.drawImage(img, -size / 2, -size / 2, size, size);
     ctx.filter = 'none';
     // Specular sheen on the cranium, upper left — same light as the ring.
     ctx.globalCompositeOperation = 'lighter';
     const sheen = ctx.createRadialGradient(
       -size * 0.16, -size * 0.3, 1, -size * 0.16, -size * 0.3, size * 0.3);
-    sheen.addColorStop(0, 'rgba(255,240,214,0.34)');
+    sheen.addColorStop(0, 'rgba(255,240,214,0.12)'); // v21: specular baked into sprite
     sheen.addColorStop(1, 'rgba(255,240,214,0)');
     ctx.fillStyle = sheen;
     ctx.beginPath();
@@ -231,14 +231,14 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
     {
       // Eye-socket ghost flame, always smouldering (green cold, ember
       // hot), flaring on hits — the sockets glow from inside the bone.
-      const flare = (hot ? 0.6 : 0.34) + flash * 0.8;
+      const flare = (hot ? 0.42 : 0.26) + flash * 0.7; // v21: flame baked in sprite, glow is accent only
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       const eyes = SKULL_EYES;
       for (const side of [-1, 1]) {
         const ex = x + side * size * eyes.dx * (index === 1 ? -1 : 1);
-        const ey = y - 6 + size * eyes.dy;
-        const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, 10 + flash * 7);
+        const ey = y - 10 + size * eyes.dy;
+        const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, 6.5 + flash * 6);
         if (hot || flash > 0.04) {
           eg.addColorStop(0, `rgba(255,220,170,${Math.min(1, flare)})`);
           eg.addColorStop(0.4, `rgba(255,120,40,${flare * 0.55})`);
@@ -250,7 +250,7 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
         }
         ctx.fillStyle = eg;
         ctx.beginPath();
-        ctx.arc(ex, ey, 10 + flash * 7, 0, Math.PI * 2);
+        ctx.arc(ex, ey, 6.5 + flash * 6, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();

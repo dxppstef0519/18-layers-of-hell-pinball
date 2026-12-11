@@ -62,6 +62,7 @@ function unwide(ctx, cx) {
 // boss and balls are drawn flat afterwards so they stay crisp and round;
 // only the playfield itself tilts away like a real cabinet.
 const WARP = { topY: 214, botY: 764, topW: 624, botW: 884, k: 0.7 };
+const LAYER_SS = 2; // v21: offscreen layers supersampled 2x for crisp shots
 const BACKGLASS = { x: 214, y: 8, w: 852, h: 198 };
 const WARP_EXP_DEN = Math.exp(WARP.k) - 1;
 function warpF(t) {
@@ -87,15 +88,18 @@ function drawWarpedTable(ctx, layer) {
   // v18 grade: saturation pulled back ~15% from v17's overcooked orange;
   // depth comes from the far-cool / near-warm lighting pass after warp.
   ctx.filter = 'brightness(1.1) saturate(1.1) contrast(1.04)';
-  const strip = 4;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const strip = 2; // v21: finer slices, source layer is 2x supersampled
   for (let sy = 0; sy < 800; sy += strip) {
     const f0 = warpF(sy / 800);
     const f1 = warpF((sy + strip) / 800);
     const dy0 = WARP.topY + (WARP.botY - WARP.topY) * f0;
     const dy1 = WARP.topY + (WARP.botY - WARP.topY) * f1;
     const w = WARP.topW + (WARP.botW - WARP.topW) * ((f0 + f1) / 2);
-    ctx.drawImage(layer, TABLE.x, sy, TABLE.width, strip,
-      640 - w / 2, dy0, w, Math.max(1.2, dy1 - dy0 + 0.7));
+    ctx.drawImage(layer, TABLE.x * LAYER_SS, sy * LAYER_SS,
+      TABLE.width * LAYER_SS, strip * LAYER_SS,
+      640 - w / 2, dy0, w, Math.max(0.8, dy1 - dy0 + 0.35));
   }
   ctx.restore();
 }
@@ -248,13 +252,41 @@ function drawBackglass(ctx, state, time, bosses) {
   mist.addColorStop(1, 'rgba(230,200,180,0.34)');
   ctx.fillStyle = mist;
   ctx.fillRect(x, y + h - 58, w, 58);
-  // Glass sheen.
-  const sheen = ctx.createLinearGradient(x, y, x + w * 0.7, y + h);
-  sheen.addColorStop(0, 'rgba(255,240,220,0.13)');
-  sheen.addColorStop(0.45, 'rgba(255,240,220,0)');
+  // Glass sheen: broad diagonal reflection band, like lit cabinet glass.
+  const sheen = ctx.createLinearGradient(x, y, x + w * 0.85, y + h);
+  sheen.addColorStop(0, 'rgba(255,240,220,0.16)');
+  sheen.addColorStop(0.3, 'rgba(255,240,220,0.05)');
+  sheen.addColorStop(0.48, 'rgba(255,250,235,0.13)');
+  sheen.addColorStop(0.62, 'rgba(255,240,220,0)');
   ctx.fillStyle = sheen;
   ctx.fillRect(x, y, w, h);
+  // Inner shadow: the glass sits recessed behind the frame.
+  const inner = (x0, y0, x1, y1, horiz) => {
+    const g = horiz
+      ? ctx.createLinearGradient(0, y0, 0, y1)
+      : ctx.createLinearGradient(x0, 0, x1, 0);
+    g.addColorStop(0, 'rgba(0,0,0,0.5)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1),
+      Math.abs(x1 - x0) || w, Math.abs(y1 - y0) || h);
+  };
+  inner(x, y + 7, x + w, y + 34, true);
+  inner(x, y + h - 7, x + w, y + h - 30, true);
+  inner(x + 7, y, x + 36, y + h, false);
+  inner(x + w - 7, y, x + w - 36, y + h, false);
   ctx.restore();
+  // Frame bevel: lit top edge, shadowed bottom ledge.
+  ctx.beginPath();
+  ctx.moveTo(x + 24, y + 3.5); ctx.lineTo(x + w - 24, y + 3.5);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,233,184,0.85)';
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x + 24, y + h - 2); ctx.lineTo(x + w - 24, y + h - 2);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.stroke();
   // Frame trim + corner lamp finials, like the Solaris cabinet lamps.
   roundRect(ctx, x + 3, y + 3, w - 6, h - 6, 23);
   ctx.lineWidth = 3;
@@ -895,6 +927,103 @@ function glowDot(ctx, x, y, r, color, strength) {
   ctx.restore();
 }
 
+/** v20 volume model: one light for the whole table — from the backglass /
+ *  centre anchor, upper-left. Every object gets a cast shadow thrown
+ *  down-right, a dark side face, a lit top face and a specular kiss, so
+ *  furniture stands ON the playfield instead of being printed on it. */
+function contactShadow(ctx, x, y, rx, ry, alpha = 0.5) {
+  ctx.save();
+  for (const [ox, oy, sc, a] of [[7, 10, 1.12, alpha * 0.45], [4, 6, 1.0, alpha]]) {
+    const g = ctx.createRadialGradient(x + ox, y + oy, 1, x + ox, y + oy, rx * sc);
+    g.addColorStop(0, `rgba(0,0,0,${a})`);
+    g.addColorStop(0.72, `rgba(0,0,0,${a * 0.55})`);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(x + ox, y + oy, rx * sc, ry * sc, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+/** A metal post/bolt standing on the field: shadow, shaded barrel, dome. */
+function drawPost(ctx, x, y, r = 7) {
+  contactShadow(ctx, x, y + r * 0.55, r * 1.25, r * 0.5, 0.55);
+  const barrel = ctx.createLinearGradient(x - r, 0, x + r, 0);
+  barrel.addColorStop(0, '#3a2008');
+  barrel.addColorStop(0.32, '#e8b45e');
+  barrel.addColorStop(0.55, '#a86f2e');
+  barrel.addColorStop(1, '#241204');
+  ctx.beginPath();
+  ctx.ellipse(x, y + r * 0.42, r, r * 0.52, 0, 0, Math.PI * 2);
+  ctx.fillStyle = barrel;
+  ctx.fill();
+  ctx.fillRect(x - r, y - r * 0.55, r * 2, r * 0.97);
+  const dome = ctx.createRadialGradient(x - r * 0.35, y - r * 0.85, 1, x, y - r * 0.55, r * 1.15);
+  dome.addColorStop(0, '#ffe9b8');
+  dome.addColorStop(0.5, '#c98a3b');
+  dome.addColorStop(1, '#4a2c10');
+  ctx.beginPath();
+  ctx.ellipse(x, y - r * 0.55, r, r * 0.58, 0, 0, Math.PI * 2);
+  ctx.fillStyle = dome;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x - r * 0.36, y - r * 0.82, r * 0.2, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,250,235,0.9)';
+  ctx.fill();
+}
+/** Playfield surface modelling, painted over the realm backdrop and under
+ *  all furniture: stone-slab seams with lit/shadow edges, a warm light
+ *  pool under the centre anchor, corners falling off into dark. */
+function drawSurfaceVolume(ctx) {
+  ctx.save();
+  ctx.beginPath();
+  roundRect(ctx, 8, 4, 584, 792, 26);
+  ctx.clip();
+  // Stone slabs: horizontal courses, staggered vertical joints. Each seam
+  // is a dark groove with a lit lip below it — carved, not printed.
+  for (let y = 92; y < 800; y += 76) {
+    ctx.fillStyle = 'rgba(0,0,0,0.30)';
+    ctx.fillRect(8, y, 584, 3.2);
+    ctx.fillStyle = 'rgba(255,214,160,0.10)';
+    ctx.fillRect(8, y + 3.2, 584, 2);
+    const off = ((y / 76) % 2) * 88;
+    for (let x = 60 + off; x < 592; x += 176) {
+      ctx.fillStyle = 'rgba(0,0,0,0.24)';
+      ctx.fillRect(x, y - 73, 2.6, 73);
+      ctx.fillStyle = 'rgba(255,214,160,0.07)';
+      ctx.fillRect(x + 2.6, y - 73, 1.8, 73);
+    }
+  }
+  // Light pool from the centre anchor + backglass spill at the far end.
+  ctx.globalCompositeOperation = 'lighter';
+  const pool = ctx.createRadialGradient(300, 448, 30, 300, 448, 430);
+  pool.addColorStop(0, 'rgba(255,150,70,0.16)');
+  pool.addColorStop(0.55, 'rgba(255,100,45,0.06)');
+  pool.addColorStop(1, 'rgba(255,100,45,0)');
+  ctx.fillStyle = pool;
+  ctx.fillRect(0, 0, 600, 800);
+  const spill = ctx.createLinearGradient(0, 0, 0, 300);
+  spill.addColorStop(0, 'rgba(255,190,130,0.13)');
+  spill.addColorStop(1, 'rgba(255,190,130,0)');
+  ctx.fillStyle = spill;
+  ctx.fillRect(0, 0, 600, 300);
+  ctx.globalCompositeOperation = 'source-over';
+  // Corners and side channels fall away from the light.
+  const corner = ctx.createRadialGradient(300, 420, 240, 300, 420, 560);
+  corner.addColorStop(0, 'rgba(0,0,0,0)');
+  corner.addColorStop(1, 'rgba(0,0,0,0.38)');
+  ctx.fillStyle = corner;
+  ctx.fillRect(0, 0, 600, 800);
+  for (const gx of [8, 592]) {
+    const ch = ctx.createLinearGradient(gx, 0, gx + (gx < 300 ? 74 : -74), 0);
+    ch.addColorStop(0, 'rgba(0,0,0,0.34)');
+    ch.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = ch;
+    ctx.fillRect(Math.min(gx, gx + (gx < 300 ? 74 : -74)), 0, 74, 800);
+  }
+  ctx.restore();
+}
+
 /** A round playfield insert lamp with an optional label under it. Every lamp
  *  smoulders at its own strength and hue — no two inserts shine alike. */
 function drawInsertLamp(ctx, x, y, r, color, lit, label, seed = 0, labelDx = 0) {
@@ -903,25 +1032,54 @@ function drawInsertLamp(ctx, x, y, r, color, lit, label, seed = 0, labelDx = 0) 
   const smoulder = 0.72 + rand() * 0.55;
   glowDot(ctx, x + (rand() - 0.5) * 4, y + (rand() - 0.5) * 4, r * (0.9 + rand() * 0.35),
     color, (lit ? 0.85 : 0.08) * smoulder);
-  ctx.beginPath();
-  // Slightly unround: inserts cast in hell are never perfect circles.
-  for (let k = 0; k <= 9; k += 1) {
-    const a = (k / 9) * Math.PI * 2;
-    const rr = r * (0.92 + rand() * 0.16);
-    const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
-    if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-  ctx.fillStyle = lit ? color : 'rgba(42,18,16,0.92)';
+  // v20: a recessed glowing well — dark metal rim proud of the stone,
+  // inner wall in shade, domed lens with white-hot core when lit.
+  const wob = [];
+  for (let k = 0; k <= 9; k += 1) wob.push(0.94 + rand() * 0.12);
+  const blob = (cx, cy, rr) => {
+    ctx.beginPath();
+    for (let k = 0; k <= 9; k += 1) {
+      const a = (k / 9) * Math.PI * 2;
+      const px = cx + Math.cos(a) * rr * wob[k];
+      const py = cy + Math.sin(a) * rr * wob[k] * 0.92;
+      if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  };
+  contactShadow(ctx, x, y + r * 0.5, r * 1.2, r * 0.55, 0.5);
+  blob(x, y + 2.2, r * 1.14);
+  const rim = ctx.createLinearGradient(x - r, y - r, x + r, y + r);
+  rim.addColorStop(0, '#8a5a24'); rim.addColorStop(0.5, '#3a2008');
+  rim.addColorStop(1, '#140a04');
+  ctx.fillStyle = rim;
   ctx.fill();
-  ctx.lineWidth = 1.6 + rand() * 1.1;
-  ctx.strokeStyle = lit ? (rand() < 0.3 ? BONE : '#ffffff') : 'rgba(242,193,78,0.45)';
-  ctx.stroke();
+  blob(x, y, r * 1.02);
+  ctx.fillStyle = 'rgba(8,3,5,0.95)'; // inner wall shadow
+  ctx.fill();
+  const lens = ctx.createRadialGradient(x - r * 0.3, y - r * 0.38, 1, x, y, r * 1.05);
+  if (lit) {
+    lens.addColorStop(0, '#ffffff');
+    lens.addColorStop(0.34, color);
+    lens.addColorStop(0.78, color);
+    lens.addColorStop(1, 'rgba(20,4,6,0.9)');
+  } else {
+    lens.addColorStop(0, 'rgba(120,80,60,0.55)');
+    lens.addColorStop(0.55, 'rgba(52,24,20,0.95)');
+    lens.addColorStop(1, 'rgba(10,4,6,0.98)');
+  }
+  blob(x, y - 0.8, r * 0.9);
+  ctx.fillStyle = lens;
+  ctx.fill();
+  // Bevel arcs: lit upper-left rim, dark lower-right roll-off.
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = lit ? 'rgba(255,244,214,0.9)' : 'rgba(255,214,150,0.5)';
+  ctx.beginPath(); ctx.ellipse(x, y, r * 1.05, r * 0.97, 0, Math.PI * 0.95, Math.PI * 1.65); ctx.stroke();
+  ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+  ctx.beginPath(); ctx.ellipse(x, y, r * 1.05, r * 0.97, 0, Math.PI * 0.05, Math.PI * 0.7); ctx.stroke();
   if (lit) {
     ctx.beginPath();
-    ctx.arc(x - r * (0.18 + rand() * 0.3), y - r * (0.2 + rand() * 0.3),
-      r * (0.2 + rand() * 0.22), 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,244,214,0.7)';
+    ctx.arc(x - r * 0.34, y - r * 0.42, r * 0.2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
     ctx.fill();
   }
   if (label) {
@@ -939,20 +1097,37 @@ function drawInsertLamp(ctx, x, y, r, color, lit, label, seed = 0, labelDx = 0) 
 /** A chevron insert pointing up the table, for shots worth aiming at. */
 function drawShotChevron(ctx, x, y, size, color, lit) {
   glowDot(ctx, x, y, size * 0.7, color, lit ? 0.8 : 0.06);
-  ctx.beginPath();
-  ctx.moveTo(x, y - size);
-  ctx.lineTo(x + size * 0.85, y + size * 0.6);
-  ctx.lineTo(x + size * 0.3, y + size * 0.6);
-  ctx.lineTo(x + size * 0.3, y + size * 1.15);
-  ctx.lineTo(x - size * 0.3, y + size * 1.15);
-  ctx.lineTo(x - size * 0.3, y + size * 0.6);
-  ctx.lineTo(x - size * 0.85, y + size * 0.6);
-  ctx.closePath();
-  ctx.fillStyle = lit ? color : 'rgba(42,18,16,0.92)';
+  const chev = (ox, oy) => {
+    ctx.beginPath();
+    ctx.moveTo(x + ox, y - size + oy);
+    ctx.lineTo(x + size * 0.85 + ox, y + size * 0.6 + oy);
+    ctx.lineTo(x + size * 0.3 + ox, y + size * 0.6 + oy);
+    ctx.lineTo(x + size * 0.3 + ox, y + size * 1.15 + oy);
+    ctx.lineTo(x - size * 0.3 + ox, y + size * 1.15 + oy);
+    ctx.lineTo(x - size * 0.3 + ox, y + size * 0.6 + oy);
+    ctx.lineTo(x - size * 0.85 + ox, y + size * 0.6 + oy);
+    ctx.closePath();
+  };
+  chev(4, 7); ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fill();
+  chev(2, 3.6); ctx.fillStyle = '#2e0d12'; ctx.fill(); // side face
+  chev(0, 0);
+  const cg = ctx.createLinearGradient(x - size, y - size, x + size, y + size);
+  if (lit) {
+    cg.addColorStop(0, '#ffffff'); cg.addColorStop(0.35, color);
+    cg.addColorStop(1, 'rgba(30,5,8,0.95)');
+  } else {
+    cg.addColorStop(0, 'rgba(110,70,50,0.9)');
+    cg.addColorStop(0.5, 'rgba(52,24,20,0.95)');
+    cg.addColorStop(1, 'rgba(12,5,7,0.98)');
+  }
+  ctx.fillStyle = cg;
   ctx.fill();
   ctx.lineWidth = 2;
-  ctx.strokeStyle = lit ? '#ffffff' : 'rgba(242,193,78,0.45)';
+  ctx.strokeStyle = lit ? '#ffffff' : 'rgba(242,193,78,0.55)';
   ctx.stroke();
+  ctx.beginPath(); // lit left bevel
+  ctx.moveTo(x, y - size); ctx.lineTo(x - size * 0.85, y + size * 0.6);
+  ctx.lineWidth = 2.4; ctx.strokeStyle = 'rgba(255,240,214,0.8)'; ctx.stroke();
   // A smaller ghost chevron inside, offset — inserts never sit dead centre.
   ctx.beginPath();
   ctx.moveTo(x + 1.5, y - size * 0.45);
@@ -1503,20 +1678,67 @@ function paintPlayfieldOverlay(ctx) {
   const guideCols = ['rgba(247,220,190,0.5)', 'rgba(255,190,140,0.45)'];
   [70, 140, 210, 280, 350, 420].forEach((x, i) => {
     const guideY = 158 - 98 * Math.sqrt(Math.max(0, 1 - ((x - 301) / 237) ** 2));
+    const gy0 = Math.min(146, guideY + 14);
+    const gx1 = x + (i % 2 ? 1.5 : -1.5);
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    ctx.lineWidth = 5.5;
+    ctx.beginPath(); ctx.moveTo(x + 3, gy0 + 6); ctx.lineTo(gx1 + 3, 154); ctx.stroke();
+    ctx.strokeStyle = '#4a2c10';
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(x + 1.2, gy0 + 2.6); ctx.lineTo(gx1 + 1.2, 150.6); ctx.stroke();
     ctx.strokeStyle = guideCols[i % guideCols.length];
-    ctx.lineWidth = 2.4 + (i % 3) * 0.7;
+    ctx.lineWidth = 3.6 + (i % 3) * 0.7;
     ctx.beginPath();
-    ctx.moveTo(x, Math.min(146, guideY + 14));
-    ctx.lineTo(x + (i % 2 ? 1.5 : -1.5), 148);
+    ctx.moveTo(x, gy0);
+    ctx.lineTo(gx1, 148);
     ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,240,214,0.75)';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.moveTo(x - 1.2, gy0 - 1); ctx.lineTo(gx1 - 1.2, 147); ctx.stroke();
   });
   // The S-A-T-A-N letters themselves are drawn each frame over the gate doors
   // (drawLaneLetters), so the shut doors can never swallow them.
   // Walls: bronze rails, worn unevenly along their length.
   ctx.lineCap = 'round';
   const railCols = ['#c98a3b', '#e8b45e', '#a86f2e', '#b87a34'];
+  // v20: rails are extruded bronze walls, not lines — cast shadow thrown
+  // down-right, dark side face, lit top face, pale highlight along the
+  // upper-left edge. Widths grow ~1.6x so the wall has a visible top.
   const rail = (pts, width, seed = 1) => {
     const rand = seededRand(seed * 101 + Math.round(pts[0].x));
+    const wob = [];
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const a = pts[i], b = pts[i + 1];
+      const segs = Math.max(1, Math.round(Math.hypot(b.x - a.x, b.y - a.y) / 64));
+      for (let k = 0; k < segs; k += 1) wob.push(0.85 + rand() * 0.35);
+    }
+    const trace = (ox, oy) => {
+      let idx = 0;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i], b = pts[i + 1];
+        const segs = Math.max(1, Math.round(Math.hypot(b.x - a.x, b.y - a.y) / 64));
+        for (let k = 0; k < segs; k += 1) {
+          ctx.beginPath();
+          ctx.moveTo(a.x + (b.x - a.x) * (k / segs) + ox, a.y + (b.y - a.y) * (k / segs) + oy);
+          ctx.lineTo(a.x + (b.x - a.x) * ((k + 1) / segs) + ox,
+            a.y + (b.y - a.y) * ((k + 1) / segs) + oy);
+          ctx.lineWidth = width * 1.6 * wob[idx];
+          ctx.stroke();
+          idx += 1;
+        }
+      }
+    };
+    ctx.strokeStyle = 'rgba(0,0,0,0.34)';
+    trace(7, 13); // soft cast shadow on the stone
+    ctx.strokeStyle = 'rgba(0,0,0,0.42)';
+    trace(4, 8);
+    ctx.strokeStyle = '#2e1806'; // side face in shade
+    trace(2, 4.5);
+    ctx.strokeStyle = '#5c3410';
+    trace(1, 2.2);
+    // Lit top face, worn unevenly segment by segment.
+    let idx = 0;
     for (let i = 0; i < pts.length - 1; i += 1) {
       const a = pts[i], b = pts[i + 1];
       const segs = Math.max(1, Math.round(Math.hypot(b.x - a.x, b.y - a.y) / 64));
@@ -1524,11 +1746,23 @@ function paintPlayfieldOverlay(ctx) {
         ctx.beginPath();
         ctx.moveTo(a.x + (b.x - a.x) * (k / segs), a.y + (b.y - a.y) * (k / segs));
         ctx.lineTo(a.x + (b.x - a.x) * ((k + 1) / segs), a.y + (b.y - a.y) * ((k + 1) / segs));
-        ctx.lineWidth = width * (0.8 + rand() * 0.45);
+        ctx.lineWidth = width * 1.6 * wob[idx];
         ctx.strokeStyle = railCols[Math.floor(rand() * railCols.length)];
         ctx.stroke();
+        idx += 1;
       }
     }
+    // Highlight kiss along the upper-left rim.
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = '#ffe9b8';
+    ctx.lineWidth = Math.max(1.4, width * 0.34);
+    ctx.beginPath();
+    pts.forEach((pt, i) => (i === 0
+      ? ctx.moveTo(pt.x - width * 0.42, pt.y - width * 0.5)
+      : ctx.lineTo(pt.x - width * 0.42, pt.y - width * 0.5)));
+    ctx.stroke();
+    ctx.restore();
   };
   rail(hellGateArchPoints(), 7, 1);
   rail(hellGateArchPoints(), 2.6, 2);
@@ -1548,6 +1782,12 @@ function paintPlayfieldOverlay(ctx) {
   }
   rail(innerArch, 4, 12);
   rail([{ x: 134, y: 540 }, { x: 98, y: 460 }], 5, 13);
+  // Standing posts where walls end and lanes divide.
+  for (const [px, py, pr] of [[26, 158, 8], [576, 158, 8], [536, 196, 7],
+    [500, 238, 7], [500, 640, 7], [64, 580, 7], [462, 580, 7], [64, 700, 7],
+    [462, 700, 7], [98, 460, 6.5], [134, 540, 6.5], [116, 172, 6.5],
+    [70, 148, 5.5], [140, 148, 5.5], [210, 148, 5.5], [280, 148, 5.5],
+    [350, 148, 5.5], [420, 148, 5.5]]) drawPost(ctx, px, py, pr);
   // Flame tongues licking up behind the flippers. The apron title is drawn
   // each frame over the flipper tips (drawApron) so it always reads whole.
   paintFlameRow(ctx, 800);
@@ -1564,6 +1804,8 @@ function paintHellGate(ctx) {
   ctx.save();
   const pillar = (x, chars, seed) => {
     const rand = seededRand(seed);
+    ctx.fillStyle = 'rgba(0,0,0,0.42)';
+    ctx.fillRect(x - 6, 66, 30, 116); // cast shadow down-right
     const g = ctx.createLinearGradient(x - 13, 0, x + 13, 0);
     g.addColorStop(0, '#2a0810');
     g.addColorStop(0.35, '#7d1626');
@@ -1577,10 +1819,21 @@ function paintHellGate(ctx) {
     ctx.clip();
     mottle(ctx, x - 13, 58, 26, 118, seed + 3, ['#12040a', '#8a5a14'], 12, 0.25);
     ctx.restore();
-    ctx.fillStyle = GOLD;
+    const cap = ctx.createLinearGradient(0, 166, 0, 180);
+    cap.addColorStop(0, '#ffe9b8'); cap.addColorStop(0.4, GOLD);
+    cap.addColorStop(1, '#6e4512');
+    ctx.fillStyle = cap;
     ctx.fillRect(x - 17, 168, 34, 9);
-    ctx.fillStyle = '#a86f2e';
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(x - 17, 177, 34, 3.4);
+    const cap2 = ctx.createLinearGradient(0, 50, 0, 62);
+    cap2.addColorStop(0, '#e8b45e'); cap2.addColorStop(1, '#4a2c10');
+    ctx.fillStyle = cap2;
     ctx.fillRect(x - 17, 52, 34, 8);
+    ctx.fillStyle = 'rgba(255,233,184,0.8)';
+    ctx.fillRect(x - 13, 58, 2.4, 118); // lit left edge of the pillar
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(x + 10.6, 58, 2.4, 118);
     // Vertical couplet strip: bone characters, composed like carved wood.
     ctx.fillStyle = '#160409';
     ctx.fillRect(x - 9, 74, 18, 88);
@@ -1604,6 +1857,18 @@ function paintHellGate(ctx) {
   pillar(468, '地狱深', 222);
   // Double roof with upturned eaves, tiles mottled and edges uneven.
   const roof = (y, half, lift, seed) => {
+    ctx.save();
+    ctx.translate(6, 11);
+    ctx.beginPath();
+    ctx.moveTo(260 - half, y + lift);
+    ctx.quadraticCurveTo(260 - half * 0.55, y - 6, 260, y - 12);
+    ctx.quadraticCurveTo(260 + half * 0.55, y - 6, 260 + half, y + lift);
+    ctx.quadraticCurveTo(260 + half * 0.6, y + 8, 260, y + 6);
+    ctx.quadraticCurveTo(260 - half * 0.6, y + 8, 260 - half, y + lift);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fill();
+    ctx.restore();
     ctx.beginPath();
     ctx.moveTo(260 - half, y + lift);
     ctx.quadraticCurveTo(260 - half * 0.55, y - 6, 260, y - 12);
@@ -1633,6 +1898,12 @@ function paintHellGate(ctx) {
     ctx.restore();
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = GOLD;
+    ctx.stroke();
+    ctx.beginPath(); // ridge highlight
+    ctx.moveTo(260 - half * 0.92, y + lift - 3);
+    ctx.quadraticCurveTo(260, y - 15, 260 + half * 0.92, y + lift - 3);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(255,214,150,0.75)';
     ctx.stroke();
   };
   roof(66, 238, 14, 333);
@@ -1853,13 +2124,24 @@ function drawFlipper(ctx, flipper, side = 0) {
   const ux = dx / len, uy = dy / len;
   const nx = -uy, ny = ux;
   const baseR = 20, tipR = 13; // v17: ~1.5x bats, rival-sized
-  ctx.beginPath();
-  ctx.moveTo(flipper.px + nx * baseR, flipper.py + ny * baseR);
-  ctx.lineTo(tip.x + nx * tipR, tip.y + ny * tipR);
-  ctx.quadraticCurveTo(tip.x + ux * tipR, tip.y + uy * tipR, tip.x - nx * tipR, tip.y - ny * tipR);
-  ctx.lineTo(flipper.px - nx * baseR, flipper.py - ny * baseR);
-  ctx.quadraticCurveTo(flipper.px - ux * baseR, flipper.py - uy * baseR, flipper.px + nx * baseR, flipper.py + ny * baseR);
-  ctx.closePath();
+  const batPath = (ox, oy) => {
+    ctx.beginPath();
+    ctx.moveTo(flipper.px + nx * baseR + ox, flipper.py + ny * baseR + oy);
+    ctx.lineTo(tip.x + nx * tipR + ox, tip.y + ny * tipR + oy);
+    ctx.quadraticCurveTo(tip.x + ux * tipR + ox, tip.y + uy * tipR + oy,
+      tip.x - nx * tipR + ox, tip.y - ny * tipR + oy);
+    ctx.lineTo(flipper.px - nx * baseR + ox, flipper.py - ny * baseR + oy);
+    ctx.quadraticCurveTo(flipper.px - ux * baseR + ox, flipper.py - uy * baseR + oy,
+      flipper.px + nx * baseR + ox, flipper.py + ny * baseR + oy);
+    ctx.closePath();
+  };
+  // v20: the bat has thickness — dark side face extruded toward viewer.
+  batPath(3, 9); ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fill();
+  batPath(1.6, 5.5);
+  const sideG = ctx.createLinearGradient(flipper.px, flipper.py, tip.x, tip.y);
+  sideG.addColorStop(0, '#4a0a14'); sideG.addColorStop(1, '#1c0508');
+  ctx.fillStyle = sideG; ctx.fill();
+  batPath(0, 0);
   // Bone-white into blood-red, dark outline: the bats read at thumbnail size.
   const stops = ['#fff6e0', '#f4ead2', '#c1121f'];
   const grad = ctx.createLinearGradient(flipper.px, flipper.py - 16, flipper.px, flipper.py + 16);
@@ -1872,13 +2154,32 @@ function drawFlipper(ctx, flipper, side = 0) {
   ctx.lineWidth = 3.4;
   ctx.strokeStyle = '#1c0508';
   ctx.stroke();
+  // Gloss streak along the bat's spine + lit upper edge.
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.arc(flipper.px, flipper.py, 8, 0, Math.PI * 2);
-  ctx.fillStyle = CRIMSON;
+  ctx.moveTo(flipper.px + ux * 6 - nx * 5, flipper.py + uy * 6 - ny * 5);
+  ctx.lineTo(tip.x - ux * 8 - nx * 4, tip.y - uy * 8 - ny * 4);
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = 'rgba(255,250,235,0.5)';
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(flipper.px + nx * baseR * 0.92, flipper.py + ny * baseR * 0.92);
+  ctx.lineTo(tip.x + nx * tipR * 0.92, tip.y + ny * tipR * 0.92);
+  ctx.lineWidth = 2.2;
+  ctx.strokeStyle = 'rgba(255,233,184,0.85)';
+  ctx.stroke();
+  // Pivot dome, shaded like a metal cap.
+  const dome = ctx.createRadialGradient(flipper.px - 3, flipper.py - 3.4, 1,
+    flipper.px, flipper.py, 9);
+  dome.addColorStop(0, '#ff8a7a'); dome.addColorStop(0.5, CRIMSON);
+  dome.addColorStop(1, '#38060e');
+  ctx.beginPath();
+  ctx.arc(flipper.px, flipper.py, 8.4, 0, Math.PI * 2);
+  ctx.fillStyle = dome;
   ctx.fill();
   ctx.beginPath();
-  ctx.arc(flipper.px - 2, flipper.py - 2, 2, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(255,240,210,0.55)';
+  ctx.arc(flipper.px - 2.6, flipper.py - 3, 2.1, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,240,210,0.9)';
   ctx.fill();
   ctx.restore();
 }
@@ -1936,13 +2237,35 @@ function drawRampTube(ctx, path, jackpotLit, time) {
   const supRand = seededRand(606);
   for (let d = 110; d < path.totalLength - 40; d += 130 + supRand() * 80) {
     const p = pathPointAt(path, d);
-    ctx.strokeStyle = ['rgba(160,90,60,0.45)', 'rgba(120,80,60,0.4)'][Math.floor(supRand() * 2)];
-    ctx.lineWidth = 3.4 + supRand() * 1.6;
+    const footX = p.x + (supRand() - 0.5) * 8;
+    const footY = Math.min(790, p.y + 74);
+    contactShadow(ctx, footX, footY, 13, 5, 0.5);
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(36,18,8,0.9)';
+    ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(p.x + 1.6, p.y + 15); ctx.lineTo(footX + 1.6, footY); ctx.stroke();
+    ctx.strokeStyle = ['rgba(216,160,100,0.85)', 'rgba(180,130,84,0.85)'][Math.floor(supRand() * 2)];
+    ctx.lineWidth = 4.6;
+    ctx.beginPath(); ctx.moveTo(p.x, p.y + 14); ctx.lineTo(footX, footY); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,233,184,0.85)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(p.x - 1.4, p.y + 14); ctx.lineTo(footX - 1.4, footY); ctx.stroke();
+  }
+  // Cast shadow of the whole tube on the stone below.
+  ctx.save();
+  ctx.lineCap = 'round';
+  for (const [ox, oy, a] of [[10, 22, 0.22], [6, 14, 0.3]]) {
     ctx.beginPath();
-    ctx.moveTo(p.x, p.y + 14);
-    ctx.lineTo(p.x + (supRand() - 0.5) * 8, Math.min(790, p.y + 74));
+    for (let d = 0; d <= path.totalLength; d += step) {
+      const p = pathPointAt(path, d);
+      if (d === 0) ctx.moveTo(p.x + ox, p.y + oy);
+      else ctx.lineTo(p.x + ox, p.y + oy);
+    }
+    ctx.lineWidth = 34;
+    ctx.strokeStyle = `rgba(0,0,0,${a})`;
     ctx.stroke();
   }
+  ctx.restore();
   // Tube floor first, in uneven translucent patches.
   const floorCols = jackpotLit
     ? ['rgba(242,193,78,0.2)', 'rgba(255,106,42,0.16)']
@@ -1972,8 +2295,27 @@ function drawRampTube(ctx, path, jackpotLit, time) {
       ctx.beginPath();
       ctx.moveTo(p0.x - Math.sin(p0.angle) * offset, p0.y + Math.cos(p0.angle) * offset);
       ctx.lineTo(p1.x - Math.sin(p1.angle) * offset, p1.y + Math.cos(p1.angle) * offset);
-      ctx.lineWidth = 4 + (segI % 3) * 0.7;
+      ctx.lineWidth = 5.6 + (segI % 3) * 0.8;
+      ctx.strokeStyle = 'rgba(30,10,6,0.85)'; // rail side in shade
+      ctx.beginPath();
+      ctx.moveTo(p0.x - Math.sin(p0.angle) * offset + 1.4,
+        p0.y + Math.cos(p0.angle) * offset + 3);
+      ctx.lineTo(p1.x - Math.sin(p1.angle) * offset + 1.4,
+        p1.y + Math.cos(p1.angle) * offset + 3);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p0.x - Math.sin(p0.angle) * offset, p0.y + Math.cos(p0.angle) * offset);
+      ctx.lineTo(p1.x - Math.sin(p1.angle) * offset, p1.y + Math.cos(p1.angle) * offset);
+      ctx.lineWidth = 4.6 + (segI % 3) * 0.7;
       ctx.strokeStyle = railCols[segI % railCols.length];
+      ctx.stroke();
+      ctx.beginPath(); // highlight thread on the rail crown
+      ctx.moveTo(p0.x - Math.sin(p0.angle) * offset - 1.2,
+        p0.y + Math.cos(p0.angle) * offset - 1.6);
+      ctx.lineTo(p1.x - Math.sin(p1.angle) * offset - 1.2,
+        p1.y + Math.cos(p1.angle) * offset - 1.6);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255,240,214,0.8)';
       ctx.stroke();
       segI += 1;
     }
@@ -2002,6 +2344,21 @@ function drawRampTube(ctx, path, jackpotLit, time) {
 }
 
 function drawWireform(ctx, path) {
+  // Cast shadow first: the wireform floats above the stone.
+  ctx.save();
+  ctx.lineCap = 'round';
+  for (const [ox, oy, a] of [[8, 18, 0.2], [5, 11, 0.3]]) {
+    ctx.beginPath();
+    for (let d = 0; d <= path.totalLength; d += 16) {
+      const p = pathPointAt(path, d);
+      if (d === 0) ctx.moveTo(p.x + ox, p.y + oy);
+      else ctx.lineTo(p.x + ox, p.y + oy);
+    }
+    ctx.lineWidth = 30;
+    ctx.strokeStyle = `rgba(0,0,0,${a})`;
+    ctx.stroke();
+  }
+  ctx.restore();
   // Outer rail rotted gold, inner rail corpse grey, both in uneven segments.
   const railSets = [
     [-13, ['rgba(232,180,94,0.9)', 'rgba(201,138,59,0.9)', 'rgba(255,150,80,0.85)']],
@@ -2015,8 +2372,27 @@ function drawWireform(ctx, path) {
       ctx.beginPath();
       ctx.moveTo(p0.x - Math.sin(p0.angle) * offset, p0.y + Math.cos(p0.angle) * offset);
       ctx.lineTo(p1.x - Math.sin(p1.angle) * offset, p1.y + Math.cos(p1.angle) * offset);
-      ctx.lineWidth = 3 + (segI % 3) * 0.6;
+      ctx.lineWidth = 4.6 + (segI % 3) * 0.6;
+      ctx.strokeStyle = 'rgba(28,14,6,0.85)';
+      ctx.beginPath();
+      ctx.moveTo(p0.x - Math.sin(p0.angle) * offset + 1.2,
+        p0.y + Math.cos(p0.angle) * offset + 2.6);
+      ctx.lineTo(p1.x - Math.sin(p1.angle) * offset + 1.2,
+        p1.y + Math.cos(p1.angle) * offset + 2.6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p0.x - Math.sin(p0.angle) * offset, p0.y + Math.cos(p0.angle) * offset);
+      ctx.lineTo(p1.x - Math.sin(p1.angle) * offset, p1.y + Math.cos(p1.angle) * offset);
+      ctx.lineWidth = 3.8 + (segI % 3) * 0.6;
       ctx.strokeStyle = cols[segI % cols.length];
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p0.x - Math.sin(p0.angle) * offset - 1.1,
+        p0.y + Math.cos(p0.angle) * offset - 1.4);
+      ctx.lineTo(p1.x - Math.sin(p1.angle) * offset - 1.1,
+        p1.y + Math.cos(p1.angle) * offset - 1.4);
+      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = 'rgba(255,240,214,0.75)';
       ctx.stroke();
       segI += 1;
     }
@@ -2029,16 +2405,33 @@ function drawYamaCourtSaucer(ctx, state, time) {
   const superLit = (state.multiball || state.wizard.active) && state.superJackpotLit;
   glowDot(ctx, x, y, 32, superLit ? FLAME : EMBER, lit || superLit ? 0.8 + Math.sin(time * 6) * 0.2 : 0.3);
   // Yama's Court: a stone hellgate ring with fire in its throat.
+  // v20: stacked stone courses — each ring extruded below the last.
+  contactShadow(ctx, x, y + 16, 52, 22, 0.6);
+  for (const [dy, rx, ry, c0, c1] of [
+    [13, 46, 30, '#3a1c20', '#12060a'],
+    [8, 44, 29, '#4c2428', '#1c0a10'],
+    [3, 42, 28, '#5c2e30', '#241016'],
+  ]) {
+    const stone = ctx.createLinearGradient(x - rx, y + dy - ry, x + rx, y + dy + ry);
+    stone.addColorStop(0, c0); stone.addColorStop(0.55, c1);
+    stone.addColorStop(1, '#0c0408');
+    ctx.beginPath();
+    ctx.ellipse(x, y + dy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = stone;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    ctx.stroke();
+    ctx.beginPath(); // lit lip of each course
+    ctx.ellipse(x, y + dy, rx, ry, 0, Math.PI * 1.02, Math.PI * 1.55);
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = 'rgba(255,190,130,0.55)';
+    ctx.stroke();
+  }
   ctx.beginPath();
-  ctx.ellipse(x + 5, y + 11, 43, 27, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  ctx.fill();
-  ctx.beginPath();
-  ctx.ellipse(x, y + 5, 42, 28, 0, 0, Math.PI * 2);
-  ctx.fillStyle = '#2a1216';
-  ctx.fill();
+  ctx.ellipse(x, y + 2, 40, 26, 0, 0, Math.PI * 2);
   ctx.lineWidth = 3;
-  ctx.strokeStyle = '#a86f2e';
+  ctx.strokeStyle = '#c98a3b';
   ctx.stroke();
   // Rim light on the stone ring's upper-left shoulder.
   ctx.beginPath();
@@ -2075,6 +2468,16 @@ function drawYamaCourtSaucer(ctx, state, time) {
     ctx.fill();
   }
   // Mini roof over the court, echoing the gate at the top of the table.
+  ctx.save();
+  ctx.translate(4, 8);
+  ctx.beginPath();
+  ctx.moveTo(x - 48, y - 30);
+  ctx.quadraticCurveTo(x, y - 52, x + 48, y - 30);
+  ctx.quadraticCurveTo(x, y - 40, x - 48, y - 30);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fill();
+  ctx.restore();
   ctx.beginPath();
   ctx.moveTo(x - 48, y - 30);
   ctx.quadraticCurveTo(x, y - 52, x + 48, y - 30);
@@ -2086,8 +2489,27 @@ function drawYamaCourtSaucer(ctx, state, time) {
   roofGrad.addColorStop(1, '#5c101d');
   ctx.fillStyle = roofGrad;
   ctx.fill();
+  ctx.save();
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  ctx.lineWidth = 1.5;
+  for (let tx = x - 42; tx <= x + 42; tx += 9) {
+    ctx.beginPath(); ctx.moveTo(tx, y - 50); ctx.lineTo(tx, y - 28); ctx.stroke();
+  }
+  const roofSheen = ctx.createLinearGradient(x - 48, y - 52, x + 20, y - 30);
+  roofSheen.addColorStop(0, 'rgba(255,200,150,0.35)');
+  roofSheen.addColorStop(0.6, 'rgba(255,200,150,0)');
+  ctx.fillStyle = roofSheen;
+  ctx.fillRect(x - 48, y - 52, 96, 24);
+  ctx.restore();
   ctx.lineWidth = 2.2;
   ctx.strokeStyle = GOLD;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x - 44, y - 33);
+  ctx.quadraticCurveTo(x, y - 54, x + 44, y - 33);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,214,150,0.8)';
   ctx.stroke();
   brushText(ctx, '阎王殿', x, y - 32, {
     size: 16, ink: 'bone', spacing: 2, maxWidth: 92,
@@ -2115,12 +2537,7 @@ function drawSoupBowlsAndLedgers(ctx, state) {
     const down = state.dropDown[i];
     // Contact shadow under the bowl, thrown down-right like every other
     // piece of furniture, so the bank sits on the field.
-    ctx.save();
-    ctx.fillStyle = 'rgba(0,0,0,0.42)';
-    ctx.beginPath();
-    ctx.ellipse(cx + 5, DROP_Y + 13, 25, 7, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    contactShadow(ctx, cx, DROP_Y + 11, 27, 8, 0.6);
     ctx.save();
     ctx.translate(cx, DROP_Y);
     if (down) ctx.globalAlpha = 0.32;
@@ -2134,13 +2551,43 @@ function drawSoupBowlsAndLedgers(ctx, state) {
     ctx.quadraticCurveTo(-20, 8, 0, 10);
     ctx.quadraticCurveTo(20, 8, 24, down ? -2 : -18);
     ctx.closePath();
-    const bowl = ctx.createLinearGradient(0, -18, 0, 12);
+    // Foot ring the bowl stands on.
+    ctx.beginPath();
+    ctx.ellipse(1.5, 11, 15, 4.6, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#14060a';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(0, 9.4, 15, 4.6, 0, 0, Math.PI * 2);
+    const foot = ctx.createLinearGradient(-15, 0, 15, 0);
+    foot.addColorStop(0, '#6e4512'); foot.addColorStop(0.4, '#c98a3b');
+    foot.addColorStop(1, '#2e1806');
+    ctx.fillStyle = foot;
+    ctx.fill();
+    const bowl = ctx.createLinearGradient(-24, -18, 24, 12);
     bowl.addColorStop(0, bowlCols[0]);
-    bowl.addColorStop(1, bowlCols[1]);
+    bowl.addColorStop(0.38, bowlCols[0]);
+    bowl.addColorStop(0.72, bowlCols[1]);
+    bowl.addColorStop(1, '#0a0306');
     ctx.fillStyle = bowl;
     ctx.fill();
+    // Curved highlight down the lit shoulder, shade rolling off right.
+    ctx.save();
+    ctx.clip();
+    const sheen = ctx.createLinearGradient(-24, 0, 24, 0);
+    sheen.addColorStop(0, 'rgba(255,200,150,0.28)');
+    sheen.addColorStop(0.3, 'rgba(255,200,150,0.05)');
+    sheen.addColorStop(0.75, 'rgba(0,0,0,0.12)');
+    sheen.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(-25, -22, 50, 34);
+    ctx.restore();
     ctx.lineWidth = 2.2;
-    ctx.strokeStyle = 'rgba(168,111,46,0.9)';
+    ctx.strokeStyle = 'rgba(216,160,90,0.95)';
+    ctx.stroke();
+    ctx.beginPath(); // rim bevel catching light
+    ctx.ellipse(0, down ? -2 : -18, 24, 6.4, 0, Math.PI * 1.05, Math.PI * 1.6);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(255,224,170,0.85)';
     ctx.stroke();
     // Cracks and old soup stains running down the glaze.
     const stainRand = seededRand(7300 + i * 61);
@@ -2234,19 +2681,50 @@ function drawSoupBowlsAndLedgers(ctx, state) {
     ctx.save();
     ctx.translate(s.x, s.y);
     ctx.rotate(i === 2 ? 0 : (i === 0 ? -0.1 : 0.1));
-    // Cast shadow + top rim light: a physical book standing on the field.
-    roundRect(ctx, -13, -16, 34, 44, 4);
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    // Cast shadow + page-block side faces: a physical book with thickness.
+    roundRect(ctx, -11, -12, 36, 46, 4);
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
     ctx.fill();
+    // Page block peeking on right and bottom edges.
+    ctx.fillStyle = '#c9b48c';
+    ctx.beginPath();
+    ctx.moveTo(17, -20); ctx.lineTo(22, -15); ctx.lineTo(22, 27); ctx.lineTo(17, 22);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-17, 22); ctx.lineTo(17, 22); ctx.lineTo(22, 27); ctx.lineTo(-12, 27);
+    ctx.closePath();
+    ctx.fillStyle = '#a68d63';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(90,60,30,0.65)';
+    ctx.lineWidth = 1;
+    for (let py = -12; py <= 24; py += 4) {
+      ctx.beginPath(); ctx.moveTo(17.6, py); ctx.lineTo(21.6, py + 4.4); ctx.stroke();
+    }
     roundRect(ctx, -17, -22, 34, 44, 4);
-    ctx.fillStyle = hit ? ['#8a5a14', '#7d3a12', '#8a5a14'][i % 3]
-      : ['#3a2a1a', '#2e1a14', '#33241a'][i % 3];
+    const cover = ctx.createLinearGradient(-17, -22, 17, 22);
+    const coverCols = hit ? [['#c98a3b', '#6e4512'], ['#b85c26', '#5c2a0e'], ['#c98a3b', '#6e4512']]
+      : [['#5c4630', '#241a10'], ['#4c3428', '#1e120c'], ['#54402c', '#20160e']];
+    cover.addColorStop(0, coverCols[i % 3][0]);
+    cover.addColorStop(1, coverCols[i % 3][1]);
+    ctx.fillStyle = cover;
     ctx.fill();
     ctx.lineWidth = 2.4;
     ctx.strokeStyle = GOLD;
     ctx.stroke();
-    ctx.fillStyle = BONE;
+    ctx.beginPath(); // lit top + left bevel
+    ctx.moveTo(-16, -21); ctx.lineTo(16, -21);
+    ctx.moveTo(-16, -21); ctx.lineTo(-16, 21);
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = 'rgba(255,233,184,0.75)';
+    ctx.stroke();
+    const page = ctx.createLinearGradient(-12, -17, 12, 17);
+    page.addColorStop(0, '#fff6e0'); page.addColorStop(0.6, BONE);
+    page.addColorStop(1, '#c9b48c');
+    ctx.fillStyle = page;
     ctx.fillRect(-12, -17, 24, 34);
+    ctx.strokeStyle = 'rgba(90,60,30,0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-12, -17, 24, 34);
     // Ledger ruling: irregular lines, some entries crossed out in blood.
     const lineRand = seededRand(800 + i * 41);
     for (let ly = -12; ly <= 12; ly += 4.6 + lineRand() * 2.6) {
@@ -2279,30 +2757,42 @@ function drawSoupBowlsAndLedgers(ctx, state) {
     { pts: [[438, 600], [438, 656], [372, 656]], flash: state.slingFlash[1] },
   ];
   for (const sling of slings) {
-    // Shadow cast down-right under the plastic, then the plastic itself.
-    ctx.beginPath();
-    sling.pts.forEach(([px, py], i) => (i === 0
-      ? ctx.moveTo(px + 6, py + 9) : ctx.lineTo(px + 6, py + 9)));
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fill();
-    ctx.beginPath();
-    sling.pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
-    ctx.closePath();
-    const slingGrad = ctx.createLinearGradient(sling.pts[0][0], sling.pts[0][1],
-      sling.pts[2][0], sling.pts[2][1]);
+    // v20: thick moulded plastic — shadow, two extrusion steps, domed top.
+    const tri = (ox, oy) => {
+      ctx.beginPath();
+      sling.pts.forEach(([px, py], i) => (i === 0
+        ? ctx.moveTo(px + ox, py + oy) : ctx.lineTo(px + ox, py + oy)));
+      ctx.closePath();
+    };
+    tri(7, 12); ctx.fillStyle = 'rgba(0,0,0,0.42)'; ctx.fill();
+    tri(4, 8); ctx.fillStyle = '#1c0508'; ctx.fill();
+    tri(2, 4); ctx.fillStyle = '#38060e'; ctx.fill();
+    tri(0, 0);
+    const scx = sling.pts.reduce((a, p) => a + p[0], 0) / 3;
+    const scy = sling.pts.reduce((a, p) => a + p[1], 0) / 3;
+    const slingGrad = ctx.createRadialGradient(scx - 14, scy - 18, 6, scx, scy, 62);
     if (sling.flash > 0.1) {
-      slingGrad.addColorStop(0, 'rgba(255,150,60,0.95)');
-      slingGrad.addColorStop(1, 'rgba(216,31,46,0.92)');
+      slingGrad.addColorStop(0, 'rgba(255,220,170,0.98)');
+      slingGrad.addColorStop(0.45, 'rgba(255,150,60,0.95)');
+      slingGrad.addColorStop(1, 'rgba(160,16,32,0.94)');
     } else {
-      slingGrad.addColorStop(0, 'rgba(58,13,20,0.94)');
-      slingGrad.addColorStop(1, 'rgba(24,8,14,0.94)');
+      slingGrad.addColorStop(0, 'rgba(122,36,44,0.96)');
+      slingGrad.addColorStop(0.55, 'rgba(58,13,20,0.96)');
+      slingGrad.addColorStop(1, 'rgba(16,5,9,0.97)');
     }
     ctx.fillStyle = slingGrad;
     ctx.fill();
     ctx.lineWidth = 3;
     ctx.strokeStyle = GOLD;
     ctx.stroke();
+    // Lit upper edges.
+    ctx.beginPath();
+    ctx.moveTo(sling.pts[0][0], sling.pts[0][1]);
+    ctx.lineTo(sling.pts[2][0], sling.pts[2][1]);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(255,233,184,0.8)';
+    ctx.stroke();
+    for (const [px, py] of sling.pts) drawPost(ctx, px, py, 6);
     const cx = sling.pts.reduce((a, p) => a + p[0], 0) / 3;
     const cy = sling.pts.reduce((a, p) => a + p[1], 0) / 3;
     drawPentagram(ctx, cx, cy, 13,
@@ -2381,8 +2871,16 @@ function drawGlassRamp(ctx, time) {
   ctx.lineWidth = 27;
   ctx.stroke(path);
   // Bright rails on both edges + centre highlight streak.
-  for (const [off, col, w] of [[-13, 'rgba(255,210,150,0.85)', 2.6],
-    [13, 'rgba(255,150,90,0.7)', 2.2], [0, 'rgba(255,240,220,0.35)', 7]]) {
+  // Dark glass edge under the body, giving the channel wall thickness.
+  ctx.save();
+  ctx.translate(2, 5);
+  ctx.strokeStyle = 'rgba(40,6,14,0.55)';
+  ctx.lineWidth = 30;
+  ctx.stroke(path);
+  ctx.restore();
+  for (const [off, col, w] of [[-13, 'rgba(255,210,150,0.95)', 4.6],
+    [13, 'rgba(255,150,90,0.85)', 4], [0, 'rgba(255,240,220,0.4)', 8],
+    [-13, 'rgba(255,250,235,0.9)', 1.6], [13, 'rgba(255,230,200,0.7)', 1.3]]) {
     ctx.save();
     ctx.translate(off * 0.35, off);
     ctx.strokeStyle = col;
@@ -2395,15 +2893,33 @@ function drawGlassRamp(ctx, time) {
   // Supports down to the playfield.
   ctx.shadowBlur = 0;
   for (const [x, y] of [[150, 528], [268, 452], [392, 372], [492, 262]]) {
+    contactShadow(ctx, x + 8, y + 60, 16, 6, 0.55);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x + 2, y + 13);
+    ctx.lineTo(x + 10, y + 58);
+    ctx.lineWidth = 8;
+    ctx.strokeStyle = 'rgba(36,18,8,0.9)';
+    ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(x, y + 12);
     ctx.lineTo(x + 8, y + 58);
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = 'rgba(216,190,150,0.55)';
+    ctx.lineWidth = 5.4;
+    ctx.strokeStyle = 'rgba(216,170,110,0.9)';
     ctx.stroke();
     ctx.beginPath();
-    ctx.ellipse(x + 8, y + 60, 13, 4.5, 0, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.moveTo(x - 1.6, y + 12);
+    ctx.lineTo(x + 6.4, y + 58);
+    ctx.lineWidth = 1.7;
+    ctx.strokeStyle = 'rgba(255,240,214,0.9)';
+    ctx.stroke();
+    // Base disc the post stands in.
+    ctx.beginPath();
+    ctx.ellipse(x + 8, y + 59, 12, 4.6, 0, 0, Math.PI * 2);
+    const base = ctx.createLinearGradient(x - 4, 0, x + 20, 0);
+    base.addColorStop(0, '#e8b45e'); base.addColorStop(0.55, '#8a5a24');
+    base.addColorStop(1, '#2e1806');
+    ctx.fillStyle = base;
     ctx.fill();
   }
   // A soul-light travelling the glass.
@@ -2459,10 +2975,19 @@ function drawShotInserts(ctx, state, time) {
   ctx.save();
   ctx.translate(518, 300);
   ctx.rotate(state.spinnerAngle);
-  ctx.fillStyle = GOLD;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRect(ctx, -13, -1, 32, 8, 4);
+  ctx.fill();
+  const spinG = ctx.createLinearGradient(0, -4, 0, 4);
+  spinG.addColorStop(0, '#ffe9b8'); spinG.addColorStop(0.5, GOLD);
+  spinG.addColorStop(1, '#6e4512');
+  ctx.fillStyle = spinG;
   roundRect(ctx, -16, -4, 16, 8, 4);
   ctx.fill();
-  ctx.fillStyle = '#8a8f7a';
+  const spinG2 = ctx.createLinearGradient(0, -4, 0, 4);
+  spinG2.addColorStop(0, '#d8dcc4'); spinG2.addColorStop(0.5, '#8a8f7a');
+  spinG2.addColorStop(1, '#3c4030');
+  ctx.fillStyle = spinG2;
   roundRect(ctx, 0, -4, 16, 8, 4);
   ctx.fill();
   ctx.restore();
@@ -2520,15 +3045,51 @@ function drawGateDoors(ctx, state, time) {
     ctx.lineWidth = 3;
     ctx.strokeStyle = GOLD;
     ctx.strokeRect(x0 + 1.5, top + 1.5, Math.max(2, w - 3), height - 3);
+    // Recessed bevel panels: dark groove, lit top-left lip.
+    if (w > 60) {
+      for (const fy of [0.08, 0.52]) {
+        const px0 = x0 + w * 0.09, pw = w * 0.82;
+        const py0 = top + height * fy, ph = height * 0.36;
+        ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(px0, py0, pw, ph);
+        ctx.strokeStyle = 'rgba(255,190,130,0.4)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(px0 + pw, py0 - 1.6); ctx.lineTo(px0 - 1.6, py0 - 1.6);
+        ctx.lineTo(px0 - 1.6, py0 + ph);
+        ctx.stroke();
+        const pshade = ctx.createLinearGradient(px0, py0, px0 + pw, py0 + ph);
+        pshade.addColorStop(0, 'rgba(255,170,110,0.10)');
+        pshade.addColorStop(1, 'rgba(0,0,0,0.28)');
+        ctx.fillStyle = pshade;
+        ctx.fillRect(px0, py0, pw, ph);
+      }
+    }
+    const doorShade = ctx.createLinearGradient(0, top, 0, top + height);
+    doorShade.addColorStop(0, 'rgba(255,200,150,0.12)');
+    doorShade.addColorStop(0.7, 'rgba(0,0,0,0)');
+    doorShade.addColorStop(1, 'rgba(0,0,0,0.42)');
+    ctx.fillStyle = doorShade;
+    ctx.fillRect(x0, top, w, height);
     // Door studs: irregular grid, mixed metals, a few missing or dark.
     for (let r = 0; r < 4; r += 1) {
       for (let c = 0; c < 5; c += 1) {
         if (rand() < 0.14) continue;
         const sx = x0 + (c + 0.5) * (w / 5) + (rand() - 0.5) * 5;
         const sy = top + 14 + r * 22 + (rand() - 0.5) * 5;
+        const sr = 2.8 + rand() * 1.9;
         ctx.beginPath();
-        ctx.arc(sx, sy, 2.4 + rand() * 1.8, 0, Math.PI * 2);
-        ctx.fillStyle = [GOLD, '#c98a3b', '#8a6a3a'][Math.floor(rand() * 3)];
+        ctx.arc(sx + 1.2, sy + 1.8, sr, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(0,0,0,0.55)';
+        ctx.fill();
+        const stud = ctx.createRadialGradient(sx - sr * 0.4, sy - sr * 0.45, 0.5, sx, sy, sr);
+        stud.addColorStop(0, '#fff2d0');
+        stud.addColorStop(0.5, [GOLD, '#c98a3b', '#a87d3a'][Math.floor(rand() * 3)]);
+        stud.addColorStop(1, '#3a2008');
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fillStyle = stud;
         ctx.fill();
       }
     }
@@ -2570,11 +3131,18 @@ function drawLaneLetters(ctx, state, time) {
     drawInsertLamp(ctx, cx, 101, 12, skill ? FLAME : lampCols[i], lit, null, 30 + i);
     // Shadow under the letter plaque + a lit top edge, so the five boxes
     // read as raised plaques on the gate, not flat decals.
-    tornRect(ctx, cx - 18, 123, 44, 44, 2.6, 600 + i * 17);
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    tornRect(ctx, cx - 15, 126, 44, 44, 2.6, 600 + i * 17);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fill();
+    tornRect(ctx, cx - 18, 122, 44, 44, 2.6, 600 + i * 17);
+    ctx.fillStyle = '#2e1806'; // plaque side face
     ctx.fill();
     tornRect(ctx, cx - 22, 117, 44, 44, 2.6, 600 + i * 17);
-    ctx.fillStyle = 'rgba(10,2,4,0.95)';
+    const plaqueG = ctx.createLinearGradient(cx - 22, 117, cx + 22, 161);
+    plaqueG.addColorStop(0, lit ? '#3a1418' : '#2c1a16');
+    plaqueG.addColorStop(0.55, '#14060a');
+    plaqueG.addColorStop(1, '#08030a');
+    ctx.fillStyle = plaqueG;
     ctx.fill();
     ctx.lineWidth = 1.8;
     ctx.strokeStyle = lit ? borderCols[i] : 'rgba(242,193,78,0.55)';
@@ -3238,25 +3806,31 @@ export function createRenderer(canvas) {
   const backdrop = createRealmBackdropPresenter(realmArt.backdrops);
   const plaque = createRealmPlaquePresenter();
   const cabinet = document.createElement('canvas');
-  cabinet.width = SCREEN.width;
-  cabinet.height = SCREEN.height;
+  cabinet.width = SCREEN.width * LAYER_SS;
+  cabinet.height = SCREEN.height * LAYER_SS;
   const cctx = cabinet.getContext('2d');
+  cctx.scale(LAYER_SS, LAYER_SS);
+  cctx.imageSmoothingQuality = 'high';
   paintCabinet(cctx);
   paintRightPanel(cctx);
   paintLeftPanelFrame(cctx);
   // Table furniture on transparency, composited over the realm backdrop.
   const tableArt = document.createElement('canvas');
-  tableArt.width = SCREEN.width;
-  tableArt.height = SCREEN.height;
-  paintPlayfieldOverlay(tableArt.getContext('2d'));
+  tableArt.width = SCREEN.width * LAYER_SS;
+  tableArt.height = SCREEN.height * LAYER_SS;
+  const tactx = tableArt.getContext('2d');
+  tactx.scale(LAYER_SS, LAYER_SS);
+  tactx.imageSmoothingQuality = 'high';
+  paintPlayfieldOverlay(tactx);
   const dmd = document.createElement('canvas');
   dmd.width = 548; // 2x the 274x180 on-screen DMD: supersampled, never upscaled
   dmd.height = 360;
   // v17: the flat table layer, slice-warped onto the tilted trapezoid.
   const tableLayer = document.createElement('canvas');
-  tableLayer.width = SCREEN.width;
-  tableLayer.height = SCREEN.height;
+  tableLayer.width = SCREEN.width * LAYER_SS;
+  tableLayer.height = SCREEN.height * LAYER_SS;
   const lctx = tableLayer.getContext('2d');
+  lctx.imageSmoothingQuality = 'high';
 
   function draw(state, table, extras) {
     const scale = Math.min(canvas.width / SCREEN.width, canvas.height / SCREEN.height);
@@ -3270,7 +3844,9 @@ export function createRenderer(canvas) {
     if (state.shake > 0.2) {
       ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
     }
-    ctx.drawImage(cabinet, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(cabinet, 0, 0, SCREEN.width, SCREEN.height);
     const corners = drawCabinetDepth(ctx, state.time, state);
     drawBackglass(ctx, state, state.time, bosses);
 
@@ -3280,12 +3856,14 @@ export function createRenderer(canvas) {
     // the table's perspective and light like art printed on the playfield
     // — v17 drew it flat above the warp and it read as a pasted sticker.
     // Only the balls stay out, drawn flat so they stay round.
+    lctx.setTransform(LAYER_SS, 0, 0, LAYER_SS, 0, 0);
     lctx.clearRect(0, 0, SCREEN.width, SCREEN.height);
     lctx.save();
     wideTable(lctx);
     backdrop.drawRealmBackdrop(lctx, state, state.time);
+    drawSurfaceVolume(lctx);
     lctx.restore();
-    lctx.drawImage(tableArt, 0, 0);
+    lctx.drawImage(tableArt, 0, 0, SCREEN.width, SCREEN.height);
     // v19: NO boss on the playfield surface — the boss stands upright in
     // the backglass above the table, facing the player. Playfield stays
     // clean: backdrop painting, lanes and furniture only.
