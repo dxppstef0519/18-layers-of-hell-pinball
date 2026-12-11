@@ -92,8 +92,10 @@ export function createRealmBackdropPresenter(backdrops) {
     ctx.clip();
     const sink = ctx.createRadialGradient(300, 430, 90, 300, 430, 520);
     const depth = current / 3;
-    sink.addColorStop(0, `rgba(6,2,5,${0.26 + depth * 0.16})`);
-    sink.addColorStop(0.62, `rgba(6,2,5,${0.12 + depth * 0.08})`);
+    // v17: sink halved — the paintings carry the thumbnail now, lifted
+    // and saturated at warp time; horror stays, mud goes.
+    sink.addColorStop(0, `rgba(6,2,5,${0.12 + depth * 0.08})`);
+    sink.addColorStop(0.62, `rgba(6,2,5,${0.05 + depth * 0.04})`);
     sink.addColorStop(1, 'rgba(6,2,5,0)');
     ctx.fillStyle = sink;
     ctx.fillRect(0, 0, 600, 800);
@@ -121,6 +123,10 @@ export function createRealmBackdropPresenter(backdrops) {
  */
 export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, index) {
   const { x, y } = spot;
+  // v16 wide table: counter the x-stretch so skulls stay round, and draw
+  // them larger — bumpers are hero furniture on the big table.
+  const countered = ctx.__wide ? (ctx.save(), ctx.translate(x, 0),
+    ctx.scale(1 / ctx.__wide, 1), ctx.translate(-x, 0), true) : false;
   const img = hot ? skulls.hot : skulls.cold;
   const auraCol = hot ? '#ff3b1f' : ['#12c79a', '#0a9a7a', '#3c9a5e'][index % 3];
   // Ghost-fire glow behind the skull, breathing with the flame.
@@ -138,24 +144,94 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
   ctx.restore();
   if (img && img.complete && img.naturalWidth > 0) {
     // ~65% of the v12 visual size: bumpers, not billboards.
-    const size = (hot ? 70 : 65) * (1 + flash * 0.09);
+    const size = (hot ? 88 : 82) * (1 + flash * 0.09);
+    // v18 housing: the skull is mounted in a cast bronze bumper ring —
+    // contact shadow, bevelled metal base with rivets, dark socket disc —
+    // so it reads as physical table furniture, not a pasted sticker.
+    const ringR = size * 0.47;
+    ctx.save();
+    // Contact shadow thrown down-right, away from the backglass light.
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.beginPath();
+    ctx.ellipse(x + 7, y + size * 0.3, ringR * 0.98, ringR * 0.34, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath();
+    ctx.ellipse(x + 12, y + size * 0.36, ringR * 1.05, ringR * 0.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Bronze base: lit from the upper left, falling to near-black below.
+    const bronze = ctx.createRadialGradient(
+      x - ringR * 0.45, y - ringR * 0.55, ringR * 0.15,
+      x, y, ringR * 1.12);
+    bronze.addColorStop(0, hot ? '#e8a34e' : '#c98a3b');
+    bronze.addColorStop(0.45, '#8a5a24');
+    bronze.addColorStop(0.8, '#4a2c10');
+    bronze.addColorStop(1, '#241204');
+    ctx.beginPath();
+    ctx.arc(x, y, ringR, 0, Math.PI * 2);
+    ctx.fillStyle = bronze;
+    ctx.fill();
+    // Bevel: bright arc where the rim catches light (upper left), dark
+    // arc where it rolls away (lower right).
+    ctx.lineWidth = 3.2;
+    ctx.strokeStyle = 'rgba(255,214,150,0.85)';
+    ctx.beginPath();
+    ctx.arc(x, y, ringR - 1.6, Math.PI * 0.95, Math.PI * 1.72);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(10,4,2,0.8)';
+    ctx.beginPath();
+    ctx.arc(x, y, ringR - 1.6, Math.PI * 0.05, Math.PI * 0.72);
+    ctx.stroke();
+    // Inner socket: dark disc the skull rises out of, ember/ghost lit.
+    const socket = ctx.createRadialGradient(x, y - 4, 2, x, y, ringR * 0.84);
+    socket.addColorStop(0, hot ? 'rgba(120,34,12,0.95)' : 'rgba(14,44,38,0.95)');
+    socket.addColorStop(0.7, 'rgba(16,8,10,0.97)');
+    socket.addColorStop(1, 'rgba(6,3,5,1)');
+    ctx.beginPath();
+    ctx.arc(x, y, ringR * 0.84, 0, Math.PI * 2);
+    ctx.fillStyle = socket;
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+    ctx.stroke();
+    // Rivets around the ring, each catching a pinpoint of light.
+    for (let r = 0; r < 6; r += 1) {
+      const a = (r / 6) * Math.PI * 2 + index * 0.5;
+      const rx = x + Math.cos(a) * ringR * 0.92;
+      const ry = y + Math.sin(a) * ringR * 0.92;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 2.3, 0, Math.PI * 2);
+      ctx.fillStyle = '#2c1808';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(rx - 0.8, ry - 0.8, 1, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,224,170,0.9)';
+      ctx.fill();
+    }
+    ctx.restore();
     ctx.save();
     ctx.translate(x, y - 6);
     ctx.rotate([-0.05, 0.015, 0.06][index % 3]);
     if (index === 1) ctx.scale(-1, 1); // mirrored middle skull
+    // Graded to the table's pulled-back palette, seated in the ring.
+    ctx.filter = 'saturate(0.92) contrast(1.04) brightness(0.99)';
     ctx.drawImage(img, -size / 2, -size / 2, size, size);
-    ctx.restore();
-    // Grounding shadow under the ghost tail so the skull haunts the field
-    // instead of floating on it like a sticker.
-    ctx.save();
-    ctx.fillStyle = 'rgba(0,0,0,0.34)';
+    ctx.filter = 'none';
+    // Specular sheen on the cranium, upper left — same light as the ring.
+    ctx.globalCompositeOperation = 'lighter';
+    const sheen = ctx.createRadialGradient(
+      -size * 0.16, -size * 0.3, 1, -size * 0.16, -size * 0.3, size * 0.3);
+    sheen.addColorStop(0, 'rgba(255,240,214,0.34)');
+    sheen.addColorStop(1, 'rgba(255,240,214,0)');
+    ctx.fillStyle = sheen;
     ctx.beginPath();
-    ctx.ellipse(x, y + size * 0.34, size * 0.3, size * 0.09, 0, 0, Math.PI * 2);
+    ctx.arc(-size * 0.16, -size * 0.3, size * 0.3, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-    if (hot || flash > 0.04) {
-      // Eye flare over the painted pupils (eye line sits above centre).
-      const flare = (hot ? 0.55 : 0) + flash * 0.8;
+    {
+      // Eye-socket ghost flame, always smouldering (green cold, ember
+      // hot), flaring on hits — the sockets glow from inside the bone.
+      const flare = (hot ? 0.6 : 0.34) + flash * 0.8;
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       const eyes = SKULL_EYES;
@@ -163,9 +239,15 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
         const ex = x + side * size * eyes.dx * (index === 1 ? -1 : 1);
         const ey = y - 6 + size * eyes.dy;
         const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, 10 + flash * 7);
-        eg.addColorStop(0, `rgba(255,220,170,${Math.min(1, flare)})`);
-        eg.addColorStop(0.4, `rgba(255,120,40,${flare * 0.55})`);
-        eg.addColorStop(1, 'rgba(255,59,31,0)');
+        if (hot || flash > 0.04) {
+          eg.addColorStop(0, `rgba(255,220,170,${Math.min(1, flare)})`);
+          eg.addColorStop(0.4, `rgba(255,120,40,${flare * 0.55})`);
+          eg.addColorStop(1, 'rgba(255,59,31,0)');
+        } else {
+          eg.addColorStop(0, `rgba(190,255,230,${flare})`);
+          eg.addColorStop(0.4, `rgba(61,255,200,${flare * 0.5})`);
+          eg.addColorStop(1, 'rgba(61,255,200,0)');
+        }
         ctx.fillStyle = eg;
         ctx.beginPath();
         ctx.arc(ex, ey, 10 + flash * 7, 0, Math.PI * 2);
@@ -188,4 +270,5 @@ export function drawPaintedSkullBumper(ctx, skulls, spot, flash, hot, time, inde
     ctx.stroke();
     ctx.globalAlpha = 1;
   }
+  if (countered) ctx.restore();
 }

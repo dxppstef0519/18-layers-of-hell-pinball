@@ -5,9 +5,13 @@
 // waiting at the bottom — spell S-A-T-A-N and he answers.
 
 export const SCREEN = { width: 1280, height: 800 };
-export const TABLE = { x: 340, y: 0, width: 600, height: 800 };
-export const PANEL_LEFT = { x: 0, width: 330 };
-export const PANEL_RIGHT = { x: 950, width: 330 };
+// v16: the table dominates the frame (860 of 1280px, 67%) with slim 210px
+// panels. Playfield logic stays 600x800; render.js widens the table layer
+// horizontally and counter-scales balls, skulls, boss and text so they
+// stay round and undistorted.
+export const TABLE = { x: 210, y: 0, width: 860, height: 800 };
+export const PANEL_LEFT = { x: 0, width: 210 };
+export const PANEL_RIGHT = { x: 1070, width: 210 };
 
 export const BALL_RADIUS = 11;
 export const GRAVITY = 1400; // px/s^2, a heavy steel ball on a steep table

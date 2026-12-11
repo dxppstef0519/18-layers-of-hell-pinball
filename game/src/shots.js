@@ -36,6 +36,22 @@ function makeAutopilot(skill = 1) {
   };
 }
 
+/** Place live balls at staged spots with synthesized ember trails, so a
+ *  climax frame shows fireballs mid-flight, never an idle table. */
+function placeBalls(state, spots) {
+  const template = state.balls[0] ?? { r: 11, rampT: 0, rampSpeed: 0, saucerTimer: 0, spin: 0, stuckTime: 0 };
+  state.balls = spots.map(([x, y, vx, vy]) => ({
+    ...template,
+    x, y, vx, vy,
+    mode: 'play',
+    trail: Array.from({ length: 12 }, (_, i) => ({
+      x: x - vx * 0.016 * (i + 1),
+      y: y - vy * 0.016 * (i + 1) + i * i * 0.55,
+    })),
+  }));
+  state.pendingLaunches = [];
+}
+
 function simulate(game, seconds, autopilot, stopWhen) {
   const steps = Math.floor(seconds / STEP);
   for (let i = 0; i < steps; i += 1) {
@@ -68,6 +84,14 @@ export function stageShot(name, game) {
       game.dmdSay('LAYER 9/18', '油锅地狱 · BOILING OIL', 2.2);
       simulate(game, 0.4, pilot);
     }
+    // Climax dressing: millions on the glass, S-A-T-A-N nearly spelled,
+    // a jackpot popup still hanging over the court.
+    state.score = Math.max(state.score, 2485000);
+    state.letters = [true, true, true, true, false];
+    state.laneFlash = [1, 1, 1, 1, 0.4];
+    state.bumperFlash = [0.8, 1, 0.5];
+    state.popups.push({ x: 300, y: 420, text: '+250,000', color: '#ffe9b8', age: 0.3 });
+    placeBalls(state, [[238, 392, 260, -300]]);
     return;
   }
   if (name === 'multiball') {
@@ -103,6 +127,21 @@ export function stageShot(name, game) {
         if (spread && dmdReads && gateOpen && state.time - eruptedAt > 0.7) break;
         if (state.time - eruptedAt > 6) break;
       }
+    }
+    // Climax dressing: millions, letters lit, three fireballs spread
+    // mid-table even if the hunt frame left one in the lane.
+    state.score = Math.max(state.score, 3620000);
+    state.letters = [true, true, true, true, true];
+    state.laneFlash = [1, 1, 1, 1, 1];
+    state.bumperFlash = [1, 0.6, 0.9];
+    state.jackpotLit = true;
+    const liveBalls = state.balls.filter((b) => b.mode === 'play');
+    if (liveBalls.length < 3) {
+      placeBalls(state, [
+        [176, 380, 280, -160],
+        [430, 300, -260, 180],
+        [308, 596, 170, -400],
+      ]);
     }
     return;
   }
@@ -159,6 +198,7 @@ export function stageShot(name, game) {
     }
     simulate(game, 420, pilot, (s) => s.screen === SCREEN_GAMEOVER);
     simulate(game, 1.2, pilot);
+    state.score = Math.max(state.score, 5210000);
     return;
   }
   if (name.startsWith('bosses')) {
@@ -193,8 +233,37 @@ export function stageShot(name, game) {
     if (name === 'preview-wrath') state.wrath.active = true;
     return;
   }
-  // cover: the attract screen, lamps chasing, a few seconds in.
-  state.screen = SCREEN_ATTRACT;
-  const idle = () => ({ leftFlipper: false, rightFlipper: false, plungerHeld: false, nudge: 0 });
-  simulate(game, 2.6, idle);
+  // cover: the climax frame, never the idle attract screen — Judgment
+  // wizard mode inside Hellgate multiball at the 18th layer, S-A-T-A-N
+  // lit, three fireballs mid-flight, millions on the backglass.
+  game.startGame();
+  const pilot = makeAutopilot(1);
+  simulate(game, 6, pilot);
+  state.screen = SCREEN_PLAY;
+  state.score = 4850000;
+  state.ballNumber = 2;
+  state.descent = 3350;
+  state.zoneIndex = 3;
+  state.layerShown = layerOfDescent(state.descent);
+  state.letters = [true, true, true, true, true];
+  state.laneFlash = [1, 1, 1, 1, 1];
+  state.bumperFlash = [1, 0.7, 1];
+  state.hotBumper = 0;
+  state.multiball = true;
+  state.jackpotLit = true;
+  state.superJackpotLit = true;
+  state.gateOpen = 1;
+  state.gateFlare = 1;
+  state.wizard = { active: true, timer: 24, tier: 1 };
+  state.message = null;
+  state.messageQueue.length = 0;
+  state.popups = [
+    { x: 300, y: 408, text: '+2,500,000', color: '#ffe9b8', age: 0.25 },
+    { x: 168, y: 300, text: 'JACKPOT', color: '#ff6a2a', age: 0.5 },
+  ];
+  placeBalls(state, [
+    [205, 472, 270, -190],
+    [430, 238, -250, 130],
+    [508, 516, -190, -430],
+  ]);
 }

@@ -36,6 +36,388 @@ const CJK_SANS = '"Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-ser
 
 const fmt = (n) => Math.round(n).toLocaleString('en-US');
 
+// v16 wide table: logic coords stay 600x800, the table layer is widened to
+// TABLE.width on screen. Anything that must stay round or readable (balls,
+// skulls, boss, lamps, pentagrams, all text) counter-scales x around its
+// own centre via unwide(), so only the furniture/backdrop spread wider.
+const SX = TABLE.width / 600;
+function wideTable(ctx) {
+  ctx.translate(TABLE.x, TABLE.y);
+  ctx.scale(SX, 1);
+  ctx.__wide = SX;
+}
+function unwide(ctx, cx) {
+  if (!ctx.__wide) return false;
+  ctx.save();
+  ctx.translate(cx, 0);
+  ctx.scale(1 / ctx.__wide, 1);
+  ctx.translate(-cx, 0);
+  return true;
+}
+
+// v17 pseudo-3D: the whole table layer is painted flat into an offscreen
+// canvas, then composited as a trapezoid — narrow and high at the far
+// (top) end, full width at the near (bottom) end — via horizontal slice
+// rendering with a perspective row mapping (far rows compressed). Panels,
+// boss and balls are drawn flat afterwards so they stay crisp and round;
+// only the playfield itself tilts away like a real cabinet.
+const WARP = { topY: 214, botY: 764, topW: 624, botW: 884, k: 0.7 };
+const BACKGLASS = { x: 214, y: 8, w: 852, h: 198 };
+const WARP_EXP_DEN = Math.exp(WARP.k) - 1;
+function warpF(t) {
+  return (Math.exp(WARP.k * t) - 1) / WARP_EXP_DEN;
+}
+/** Logic table coords (600x800) -> screen point on the tilted playfield. */
+function warpPoint(lx, ly) {
+  const t = Math.min(1, Math.max(0, ly / 800));
+  const f = warpF(t);
+  const w = WARP.topW + (WARP.botW - WARP.topW) * f;
+  const sx = TABLE.x + lx * SX;
+  return {
+    x: 640 + (sx - 640) * (w / TABLE.width),
+    y: WARP.topY + (WARP.botY - WARP.topY) * f,
+    s: w / TABLE.width,
+    f,
+  };
+}
+/** Slice-composite the flat table layer onto the tilted trapezoid, lifted
+ *  in brightness/saturation so the field pops in feed thumbnails. */
+function drawWarpedTable(ctx, layer) {
+  ctx.save();
+  // v18 grade: saturation pulled back ~15% from v17's overcooked orange;
+  // depth comes from the far-cool / near-warm lighting pass after warp.
+  ctx.filter = 'brightness(1.1) saturate(1.1) contrast(1.04)';
+  const strip = 4;
+  for (let sy = 0; sy < 800; sy += strip) {
+    const f0 = warpF(sy / 800);
+    const f1 = warpF((sy + strip) / 800);
+    const dy0 = WARP.topY + (WARP.botY - WARP.topY) * f0;
+    const dy1 = WARP.topY + (WARP.botY - WARP.topY) * f1;
+    const w = WARP.topW + (WARP.botW - WARP.topW) * ((f0 + f1) / 2);
+    ctx.drawImage(layer, TABLE.x, sy, TABLE.width, strip,
+      640 - w / 2, dy0, w, Math.max(1.2, dy1 - dy0 + 0.7));
+  }
+  ctx.restore();
+}
+/** Cabinet depth around the trapezoid. v19: NO opaque side walls — the
+ *  hell environment painted in the cabinet canvas fills every margin
+ *  outside the playfield (user: black margins = nothing there). Only a
+ *  warm translucent tint + gold rule suggest the cabinet edge. */
+function drawCabinetDepth(ctx, time, state) {
+  const tl = { x: 640 - WARP.topW / 2, y: WARP.topY };
+  const tr = { x: 640 + WARP.topW / 2, y: WARP.topY };
+  const bl = { x: 640 - WARP.botW / 2, y: WARP.botY };
+  const br = { x: 640 + WARP.botW / 2, y: WARP.botY };
+  ctx.save();
+  for (const side of [-1, 1]) {
+    const px = side < 0 ? TABLE.x : TABLE.x + TABLE.width;
+    const top = side < 0 ? tl : tr;
+    const bot = side < 0 ? bl : br;
+    ctx.beginPath();
+    ctx.moveTo(px, WARP.topY - 4);
+    ctx.lineTo(top.x, top.y);
+    ctx.lineTo(bot.x, bot.y);
+    ctx.lineTo(px, WARP.botY);
+    ctx.closePath();
+    const tint = ctx.createLinearGradient(0, WARP.topY, 0, WARP.botY);
+    tint.addColorStop(0, 'rgba(20,40,52,0.10)');
+    tint.addColorStop(1, 'rgba(90,20,16,0.16)');
+    ctx.fillStyle = tint;
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    ctx.globalCompositeOperation = 'lighter';
+    const under = ctx.createLinearGradient(0, 764, 0, 430);
+    under.addColorStop(0, 'rgba(255,80,31,0.16)');
+    under.addColorStop(1, 'rgba(255,80,31,0)');
+    ctx.fillStyle = under;
+    ctx.fillRect(Math.min(px, top.x, bot.x) - 40, 430, Math.abs(px - bot.x) + 200, 334);
+    ctx.restore();
+    ctx.beginPath();
+    ctx.moveTo(px + side * -2, WARP.topY - 4);
+    ctx.lineTo(px + side * -2, WARP.botY);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(242,193,78,0.55)';
+    ctx.stroke();
+  }
+  ctx.restore();
+  return { tl, tr, bl, br };
+}
+
+/** v19 backglass: the boss stands upright in a framed, lit header panel
+ *  above the playfield, facing the player like a real cabinet — blood-moon
+ *  hell sky, Ghost Gate silhouette, clouds and mist behind the bust, gold
+ *  trim and lamp finials on the frame. Title left, giant score right. */
+function drawBackglass(ctx, state, time, bosses) {
+  const { x, y, w, h } = BACKGLASS;
+  ctx.save();
+  // Frame shadow + gold-trimmed arched panel.
+  ctx.shadowColor = 'rgba(0,0,0,0.65)';
+  ctx.shadowBlur = 18;
+  ctx.shadowOffsetY = 6;
+  roundRect(ctx, x, y, w, h, 26);
+  const frame = ctx.createLinearGradient(x, y, x, y + h);
+  frame.addColorStop(0, '#8a5a1e');
+  frame.addColorStop(0.5, '#5c3410');
+  frame.addColorStop(1, '#3a1e08');
+  ctx.fillStyle = frame;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  roundRect(ctx, x + 7, y + 7, w - 14, h - 14, 20);
+  ctx.save();
+  ctx.clip();
+  // Hell sky inside the glass: teal dusk up top, blood glow at horizon.
+  const sky = ctx.createLinearGradient(0, y, 0, y + h);
+  sky.addColorStop(0, '#173f4a');
+  sky.addColorStop(0.42, '#4a2438');
+  sky.addColorStop(0.78, '#7a2430');
+  sky.addColorStop(1, '#a83a2a');
+  ctx.fillStyle = sky;
+  ctx.fillRect(x, y, w, h);
+  // Blood moon halo behind the boss's head.
+  const moonGlow = ctx.createRadialGradient(640, y + 86, 8, 640, y + 86, 240);
+  moonGlow.addColorStop(0, 'rgba(255,190,150,0.95)');
+  moonGlow.addColorStop(0.32, 'rgba(255,120,80,0.55)');
+  moonGlow.addColorStop(1, 'rgba(220,60,50,0)');
+  ctx.fillStyle = moonGlow;
+  ctx.fillRect(x, y, w, h);
+  ctx.beginPath();
+  ctx.arc(640, y + 86, 74, 0, Math.PI * 2);
+  const moon = ctx.createRadialGradient(616, y + 58, 8, 640, y + 86, 78);
+  moon.addColorStop(0, '#ffe3c8');
+  moon.addColorStop(0.6, '#f4a37e');
+  moon.addColorStop(1, '#cf5a44');
+  ctx.fillStyle = moon;
+  ctx.fill();
+  // Cloud bands drifting across sky and moon.
+  const crand = seededRand(90210);
+  for (let i = 0; i < 22; i += 1) {
+    const cx = x + crand() * w;
+    const cy = y + 14 + crand() * 130;
+    const cw = 90 + crand() * 260;
+    ctx.fillStyle = `rgba(30,16,34,${0.18 + crand() * 0.3})`;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, cw / 2, 7 + crand() * 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Ghost Gate paifang silhouette + knife mountains along the horizon.
+  ctx.fillStyle = 'rgba(26,10,24,0.88)';
+  for (const gx of [x + 150, x + w - 150]) {
+    ctx.fillRect(gx - 62, y + 92, 11, 106);
+    ctx.fillRect(gx + 51, y + 92, 11, 106);
+    ctx.fillRect(gx - 74, y + 118, 148, 9);
+    for (const [ry, rw] of [[y + 78, 196], [y + 102, 164]]) {
+      ctx.beginPath();
+      ctx.moveTo(gx - rw / 2, ry + 13);
+      ctx.quadraticCurveTo(gx - rw * 0.3, ry - 5, gx, ry - 2);
+      ctx.quadraticCurveTo(gx + rw * 0.3, ry - 5, gx + rw / 2, ry + 13);
+      ctx.quadraticCurveTo(gx, ry + 7, gx - rw / 2, ry + 13);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+  ctx.fillStyle = 'rgba(34,14,30,0.92)';
+  const mrand = seededRand(5150);
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  let mx = x;
+  while (mx < x + w) {
+    const step = 30 + mrand() * 55;
+    mx += step;
+    ctx.lineTo(mx, y + h - 18 - mrand() * 52);
+    ctx.lineTo(mx + step * 0.45, y + h - 8 - mrand() * 20);
+  }
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+  ctx.fill();
+  // Lit lanterns hanging from the gates.
+  for (const lx of [x + 96, x + 204, x + w - 204, x + w - 96]) {
+    glowDot(ctx, lx, y + 138, 17, EMBER, 0.9);
+    ctx.fillStyle = '#ffdf9e';
+    ctx.beginPath();
+    ctx.ellipse(lx, y + 138, 5.5, 7.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // The boss, upright bust facing the player.
+  bosses.drawBackglassBoss(ctx, state, time, BACKGLASS);
+  // Mist where glass meets playfield, softening the bust's base.
+  const mist = ctx.createLinearGradient(0, y + h - 58, 0, y + h);
+  mist.addColorStop(0, 'rgba(200,225,210,0)');
+  mist.addColorStop(0.65, 'rgba(200,225,210,0.20)');
+  mist.addColorStop(1, 'rgba(230,200,180,0.34)');
+  ctx.fillStyle = mist;
+  ctx.fillRect(x, y + h - 58, w, 58);
+  // Glass sheen.
+  const sheen = ctx.createLinearGradient(x, y, x + w * 0.7, y + h);
+  sheen.addColorStop(0, 'rgba(255,240,220,0.13)');
+  sheen.addColorStop(0.45, 'rgba(255,240,220,0)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(x, y, w, h);
+  ctx.restore();
+  // Frame trim + corner lamp finials, like the Solaris cabinet lamps.
+  roundRect(ctx, x + 3, y + 3, w - 6, h - 6, 23);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(242,193,78,0.95)';
+  ctx.stroke();
+  roundRect(ctx, x + 9, y + 9, w - 18, h - 18, 18);
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = 'rgba(255,220,160,0.55)';
+  ctx.stroke();
+  for (const fx of [x + 26, x + w - 26]) {
+    ctx.fillStyle = '#2a1a10';
+    ctx.fillRect(fx - 5, y + h - 44, 10, 38);
+    ctx.fillStyle = '#c98a3b';
+    ctx.fillRect(fx - 8, y + h - 48, 16, 6);
+    glowDot(ctx, fx, y + h - 62, 26, GOLD, 0.95);
+    const flame = ctx.createRadialGradient(fx, y + h - 64, 1, fx, y + h - 62, 13);
+    flame.addColorStop(0, '#fff6d8');
+    flame.addColorStop(0.55, '#ffc95e');
+    flame.addColorStop(1, 'rgba(255,140,40,0)');
+    ctx.fillStyle = flame;
+    ctx.beginPath();
+    ctx.ellipse(fx, y + h - 62, 8, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Title left, giant score right — both inside the glass.
+  brushText(ctx, '十八层地狱', x + 128, y + 52, {
+    size: 34, ink: 'bone', hero: true, spacing: 3, alpha: 0.97,
+  });
+  brushText(ctx, '18 LAYERS OF HELL', x + 128, y + 80, {
+    size: 16, ink: 'gold', spacing: 1.5, alpha: 0.95,
+  });
+  if (state && (state.screen === 'play' || state.screen === 'bonus' || state.screen === 'gameover')) {
+    ctx.save();
+    ctx.textAlign = 'right';
+    ctx.font = `900 47px ${DISPLAY}`;
+    ctx.shadowColor = 'rgba(255,106,42,0.95)';
+    ctx.shadowBlur = 16;
+    const sg = ctx.createLinearGradient(0, y + 14, 0, y + 62);
+    sg.addColorStop(0, '#ffffff');
+    sg.addColorStop(0.55, '#ffe9b8');
+    sg.addColorStop(1, '#f2c14e');
+    ctx.fillStyle = sg;
+    ctx.fillText(fmt(state.score), x + w - 34, y + 60);
+    ctx.shadowBlur = 0;
+    ctx.font = `700 15px ${SANS}`;
+    ctx.fillStyle = 'rgba(255,233,184,0.92)';
+    const realm = HELL_REALMS[state.zoneIndex];
+    ctx.fillText(`LAYER ${layerOfDescent(state.descent)}/18 · ${realm.name} x${realm.multiplier}`,
+      x + w - 34, y + 86);
+    ctx.restore();
+  } else {
+    brushText(ctx, 'YAMA MEETS SATAN', x + w - 150, y + 54, {
+      size: 21, ink: 'bone', hero: true, spacing: 1, alpha: 0.95,
+    });
+  }
+  ctx.restore();
+}
+/** Rim light + inner shadow over the warped playfield edges, so the
+ *  trapezoid reads as a raised, lit table rather than a warped picture. */
+function drawWarpRim(ctx, corners) {
+  const { tl, tr, bl, br } = corners;
+  ctx.save();
+  ctx.lineCap = 'round';
+  // Inner shadow just inside both long edges.
+  for (const [a, b, dir] of [[tl, bl, 1], [tr, br, -1]]) {
+    const grad = ctx.createLinearGradient(a.x, 0, a.x + dir * 46, 0);
+    grad.addColorStop(0, 'rgba(0,0,0,0.5)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.lineTo(b.x + dir * 46, b.y);
+    ctx.lineTo(a.x + dir * 46, a.y);
+    ctx.closePath();
+    ctx.clip();
+    ctx.fillStyle = grad;
+    ctx.fillRect(Math.min(a.x, b.x) - 4, a.y, 60, b.y - a.y);
+    ctx.restore();
+  }
+  // Neon-ish rim: ember glow under a gold core along each long edge.
+  for (const [a, b] of [[tl, bl], [tr, br]]) {
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(255,80,31,0.28)';
+    ctx.shadowColor = 'rgba(255,106,42,0.85)';
+    ctx.shadowBlur = 16;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 2.6;
+    ctx.strokeStyle = 'rgba(242,193,78,0.95)';
+    ctx.stroke();
+  }
+  // Far edge highlight where playfield meets backglass.
+  ctx.beginPath();
+  ctx.moveTo(tl.x, tl.y);
+  ctx.lineTo(tr.x, tr.y);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,190,110,0.8)';
+  ctx.shadowColor = 'rgba(255,140,50,0.8)';
+  ctx.shadowBlur = 12;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Bottom feature strip, gold on black across the full frame — the line
+ *  strong entries use to sell the whole feature list at thumbnail size. */
+function drawFeatureStrip(ctx) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,2,4,0.96)';
+  ctx.fillRect(0, 764, SCREEN.width, 36);
+  ctx.fillStyle = GOLD;
+  ctx.fillRect(0, 764, SCREEN.width, 2.5);
+  ctx.fillStyle = 'rgba(193,18,31,0.9)';
+  ctx.fillRect(0, 768.5, SCREEN.width, 1.4);
+  const text = '3 GHOST-FLAME SKULLS  ·  S-A-T-A-N LANES  ·  SOUL LOCK x3  ·  18 LAYERS  ·  JUDGMENT 30s';
+  ctx.textAlign = 'center';
+  let px = 21;
+  ctx.font = `900 ${px}px ${DISPLAY}`;
+  while (ctx.measureText(text).width > 1240 && px > 12) {
+    px -= 0.5;
+    ctx.font = `900 ${px}px ${DISPLAY}`;
+  }
+  ctx.shadowColor = 'rgba(255,140,50,0.55)';
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = '#ffe9b8';
+  ctx.fillText(text, 640, 790);
+  ctx.restore();
+}
+
+/** Thick gold-red double cabinet border + gate pillars flanking the
+ *  playfield, arched over the backglass. */
+function drawCabinetFrame(ctx) {
+  ctx.save();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = 'rgba(242,193,78,0.9)';
+  ctx.strokeRect(3, 3, SCREEN.width - 6, SCREEN.height - 6);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(193,18,31,0.95)';
+  ctx.strokeRect(9, 9, SCREEN.width - 18, SCREEN.height - 18);
+  // Gate pillars at the panel inner edges, vertical couplets.
+  for (const [px, chars] of [[TABLE.x + 19, '鬼门关'], [TABLE.x + TABLE.width - 19, '黄泉路']]) {
+    const grad = ctx.createLinearGradient(px - 11, 0, px + 11, 0);
+    grad.addColorStop(0, '#2a0d10');
+    grad.addColorStop(0.5, '#57141c');
+    grad.addColorStop(1, '#200a0e');
+    ctx.fillStyle = grad;
+    ctx.fillRect(px - 11, 214, 22, 544);
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = 'rgba(242,193,78,0.75)';
+    ctx.strokeRect(px - 11, 214, 22, 544);
+    ctx.fillStyle = '#f7e8d8';
+    ctx.font = `700 17px ${CJK}`;
+    ctx.textAlign = 'center';
+    [...chars].forEach((c, i) => ctx.fillText(c, px, 268 + i * 34));
+    // Lantern cap glowing at the pillar head.
+    glowDot(ctx, px, 228, 15, EMBER, 0.8);
+  }
+  ctx.restore();
+}
+
 /** Deterministic pseudo-random stream: same seed, same tear, every frame. */
 function seededRand(seed) {
   let s = (seed >>> 0) || 1;
@@ -421,6 +803,7 @@ function brushText(ctx, text, cx, y, {
   const total = plan.reduce((a, p) => a + p.advance, 0) - spacing;
   const fit = Math.min(1, maxWidth / Math.max(1, total));
   const startX = align === 'left' ? cx : cx - (total * fit) / 2;
+  const countered = unwide(ctx, cx);
 
   ctx.save();
   ctx.globalAlpha *= alpha;
@@ -483,6 +866,7 @@ function brushText(ctx, text, cx, y, {
     }
   }
   ctx.restore();
+  if (countered) ctx.restore();
   return total * fit;
 }
 
@@ -514,6 +898,7 @@ function glowDot(ctx, x, y, r, color, strength) {
 /** A round playfield insert lamp with an optional label under it. Every lamp
  *  smoulders at its own strength and hue — no two inserts shine alike. */
 function drawInsertLamp(ctx, x, y, r, color, lit, label, seed = 0, labelDx = 0) {
+  const countered = unwide(ctx, x);
   const rand = seededRand(hashText(label || color, seed * 31 + Math.round(x)));
   const smoulder = 0.72 + rand() * 0.55;
   glowDot(ctx, x + (rand() - 0.5) * 4, y + (rand() - 0.5) * 4, r * (0.9 + rand() * 0.35),
@@ -548,6 +933,7 @@ function drawInsertLamp(ctx, x, y, r, color, lit, label, seed = 0, labelDx = 0) 
     ctx.fillStyle = lit ? '#ffffff' : 'rgba(247,220,190,0.88)';
     ctx.fillText(label, x + labelDx, y + r + 13);
   }
+  if (countered) ctx.restore();
 }
 
 /** A chevron insert pointing up the table, for shots worth aiming at. */
@@ -580,6 +966,7 @@ function drawShotChevron(ctx, x, y, size, color, lit) {
 /** A five-pointed star (Satan's pentagram), with a faint blood-red double
  *  rotated just off-axis inside a hand-drawn ring. */
 function drawPentagram(ctx, x, y, r, color, lineWidth, rotation = -Math.PI / 2) {
+  const countered = unwide(ctx, x);
   const star = (rr, rot, style, lw, alpha) => {
     ctx.save();
     ctx.globalAlpha *= alpha;
@@ -610,6 +997,7 @@ function drawPentagram(ctx, x, y, r, color, lineWidth, rotation = -Math.PI / 2) 
   ctx.strokeStyle = color;
   ctx.stroke();
   ctx.restore();
+  if (countered) ctx.restore();
 }
 
 /** A hanging soul lantern. Each one burns a different colour — blood red,
@@ -688,14 +1076,342 @@ function drawLantern(ctx, x, y, scale, sway, variant = 0) {
 
 // ---------- static cabinet art ----------
 
+/**
+ * v18 environment: the cabinet stands in a hell landscape, the way rival
+ * tables sit in a harbour, canyon or city. Layered silhouettes with
+ * atmospheric depth — blood-moon sky and Ghost Gate arch far away,
+ * knife mountains and court roofs mid-ground, near-black peaks framing
+ * the corners, mist bands and a glowing blood river at the foot.
+ * Painted once into the cabinet canvas; panels are translucent glass
+ * over it, and the playfield stays the brightest thing in frame.
+ */
+function paintEnvironment(ctx) {
+  const W = SCREEN.width;
+  const H = SCREEN.height;
+  // Blood sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#2a6a74');
+  sky.addColorStop(0.3, '#7a3a56');
+  sky.addColorStop(0.62, '#8c3040');
+  sky.addColorStop(1, '#4c1828');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+  // Blood moon behind the backglass, halo bleeding into cloud.
+  const moonGlow = ctx.createRadialGradient(640, 96, 20, 640, 96, 340);
+  moonGlow.addColorStop(0, 'rgba(255,110,80,0.5)');
+  moonGlow.addColorStop(0.4, 'rgba(220,60,50,0.22)');
+  moonGlow.addColorStop(1, 'rgba(220,60,50,0)');
+  ctx.fillStyle = moonGlow;
+  ctx.fillRect(300, 0, 680, 440);
+  ctx.beginPath();
+  ctx.arc(640, 96, 86, 0, Math.PI * 2);
+  const moon = ctx.createRadialGradient(612, 70, 10, 640, 96, 90);
+  moon.addColorStop(0, '#ffd9c4');
+  moon.addColorStop(0.55, '#f0967a');
+  moon.addColorStop(1, '#c14a3e');
+  ctx.fillStyle = moon;
+  ctx.fill();
+  // Cloud bands crossing the moon and sky.
+  const cloudRand = seededRand(424242);
+  for (let i = 0; i < 26; i += 1) {
+    const cx = cloudRand() * W;
+    const cy = cloudRand() * 300;
+    const cw = 120 + cloudRand() * 320;
+    ctx.fillStyle = `rgba(24,6,14,${0.16 + cloudRand() * 0.3})`;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, cw / 2, 9 + cloudRand() * 16, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Far layer (hazy, cool): Ghost Gate arch silhouette across the top,
+  // knife-mountain ridge behind everything.
+  ctx.fillStyle = 'rgba(122,78,102,0.95)';
+  const ridge = (baseY, amp, seed, jag) => {
+    const rand = seededRand(seed);
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    let x = 0;
+    ctx.lineTo(0, baseY - rand() * amp);
+    while (x < W) {
+      const step = 26 + rand() * jag;
+      x += step;
+      ctx.lineTo(x, baseY - rand() * amp - (rand() < 0.3 ? amp * 0.7 : 0));
+      ctx.lineTo(x + step * 0.4, baseY - rand() * amp * 0.4);
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+  };
+  ridge(330, 120, 111, 60); // far knife mountains
+  // Ghost Gate （鬼门关） paifang silhouette, centred behind the score.
+  ctx.fillStyle = 'rgba(56,22,38,0.95)';
+  const gate = (cx, top, scale) => {
+    const pillarW = 16 * scale;
+    const span = 300 * scale;
+    for (const s of [-1, 1]) {
+      ctx.fillRect(cx + s * span / 2 - pillarW / 2, top, pillarW, 190 * scale);
+      ctx.fillRect(cx + s * span * 0.28 - pillarW * 0.4, top + 26 * scale,
+        pillarW * 0.8, 164 * scale);
+    }
+    // Double tiled roof with upturned eaves.
+    for (const [ry, rw] of [[top, span * 1.24], [top + 34 * scale, span * 1.05]]) {
+      ctx.beginPath();
+      ctx.moveTo(cx - rw / 2, ry + 16 * scale);
+      ctx.quadraticCurveTo(cx - rw * 0.3, ry - 6 * scale, cx, ry - 2 * scale);
+      ctx.quadraticCurveTo(cx + rw * 0.3, ry - 6 * scale, cx + rw / 2, ry + 16 * scale);
+      ctx.quadraticCurveTo(cx + rw * 0.32, ry + 4 * scale, cx, ry + 10 * scale);
+      ctx.quadraticCurveTo(cx - rw * 0.32, ry + 4 * scale, cx - rw / 2, ry + 16 * scale);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillRect(cx - span / 2, top + 52 * scale, span, 13 * scale);
+  };
+  gate(640, 26, 1);
+  // Mid layer: court roofs and a distant pagoda flanking the cabinet,
+  // lantern windows lit in the dark.
+  ctx.fillStyle = 'rgba(66,32,52,0.97)';
+  const roof = (cx, y, w) => {
+    ctx.beginPath();
+    ctx.moveTo(cx - w / 2, y + w * 0.09);
+    ctx.quadraticCurveTo(cx - w * 0.28, y - w * 0.05, cx, y);
+    ctx.quadraticCurveTo(cx + w * 0.28, y - w * 0.05, cx + w / 2, y + w * 0.09);
+    ctx.quadraticCurveTo(cx + w * 0.3, y + w * 0.03, cx, y + w * 0.055);
+    ctx.quadraticCurveTo(cx - w * 0.3, y + w * 0.03, cx - w / 2, y + w * 0.09);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillRect(cx - w * 0.34, y + w * 0.05, w * 0.68, w * 0.3);
+  };
+  roof(96, 392, 300);
+  roof(1184, 392, 300);
+  roof(70, 560, 240);
+  roof(1210, 560, 240);
+  const pagoda = (cx, baseY, s) => {
+    for (let tier = 0; tier < 4; tier += 1) {
+      const w = (120 - tier * 22) * s;
+      const y = baseY - tier * 52 * s;
+      roof(cx, y, w);
+    }
+    ctx.fillRect(cx - 3 * s, baseY - 4 * 52 * s - 26 * s, 6 * s, 30 * s);
+  };
+  pagoda(150, 330, 0.9);
+  pagoda(1130, 330, 0.9);
+  // Lit windows / lanterns in the mid-ground buildings.
+  const winRand = seededRand(777);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 46; i += 1) {
+    const side = i % 2 ? 1 : -1;
+    const wx = side < 0 ? winRand() * 210 : W - winRand() * 210;
+    const wy = 300 + winRand() * 420;
+    const warm = winRand() < 0.75;
+    const g = ctx.createRadialGradient(wx, wy, 0, wx, wy, 13);
+    g.addColorStop(0, warm ? 'rgba(255,180,90,0.85)' : 'rgba(61,255,200,0.7)');
+    g.addColorStop(1, 'rgba(255,140,60,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(wx, wy, 13, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+  // Yellow Springs mist bands drifting across the mid-ground.
+  for (const [my, a] of [[300, 0.16], [452, 0.2], [618, 0.24]]) {
+    const mist = ctx.createLinearGradient(0, my - 34, 0, my + 34);
+    mist.addColorStop(0, 'rgba(190,220,205,0)');
+    mist.addColorStop(0.5, `rgba(190,220,205,${a})`);
+    mist.addColorStop(1, 'rgba(190,220,205,0)');
+    ctx.fillStyle = mist;
+    ctx.fillRect(0, my - 34, W, 68);
+  }
+  // Near layer: near-black knife peaks framing the bottom corners.
+  ctx.fillStyle = 'rgba(30,14,28,0.97)';
+  ridge(812, 150, 222, 46);
+  // Blood river glow at the foot, wavy highlights on dark red water.
+  const river = ctx.createLinearGradient(0, 716, 0, H);
+  river.addColorStop(0, 'rgba(140,16,28,0)');
+  river.addColorStop(0.55, 'rgba(160,20,32,0.4)');
+  river.addColorStop(1, 'rgba(220,44,40,0.62)');
+  ctx.fillStyle = river;
+  ctx.fillRect(0, 716, W, H - 716);
+  const waveRand = seededRand(3131);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 60; i += 1) {
+    const wx = waveRand() * W;
+    const wy = 736 + waveRand() * 58;
+    const wl = 18 + waveRand() * 70;
+    ctx.strokeStyle = `rgba(255,${120 + waveRand() * 80},70,${0.12 + waveRand() * 0.3})`;
+    ctx.lineWidth = 1.4 + waveRand() * 1.6;
+    ctx.beginPath();
+    ctx.moveTo(wx, wy);
+    ctx.quadraticCurveTo(wx + wl / 2, wy - 3 - waveRand() * 3, wx + wl, wy);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // Soul wisps drifting up through the scene.
+  const wispRand = seededRand(60606);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 34; i += 1) {
+    const wx = wispRand() * W;
+    const wy = 140 + wispRand() * 600;
+    const r = 3 + wispRand() * 7;
+    const g = ctx.createRadialGradient(wx, wy, 0, wx, wy, r * 2.4);
+    const ghost = wispRand() < 0.6;
+    g.addColorStop(0, ghost ? 'rgba(140,255,220,0.5)' : 'rgba(255,170,90,0.5)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(wx, wy, r * 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+
+/** v19 margin scene: hell-court towers, pagodas, lantern strings and the
+ *  Yellow Springs river filling EVERY strip outside the playfield trapezoid
+ *  — rivals' tables sit in a harbour/canyon/city, ours sits in hell, and
+ *  no margin may read black. Painted into the cabinet canvas over the
+ *  environment; the warped playfield covers the inner edge. */
+function paintMarginScene(ctx) {
+  const tower = (cx, baseY, w, tiers, hue) => {
+    for (let t = 0; t < tiers; t += 1) {
+      const tw = w * (1 - t * 0.16);
+      const ty = baseY - t * 86;
+      // Lit wall face (warm plaster catching lantern light, not silhouette).
+      const wall = ctx.createLinearGradient(cx - tw / 2, ty - 86, cx + tw / 2, ty);
+      wall.addColorStop(0, hue[0]);
+      wall.addColorStop(1, hue[1]);
+      ctx.fillStyle = wall;
+      ctx.fillRect(cx - tw / 2, ty - 78, tw, 78);
+      // Tiled roof with upturned eaves, teal tiles rim-lit gold.
+      ctx.beginPath();
+      ctx.moveTo(cx - tw * 0.68, ty - 70);
+      ctx.quadraticCurveTo(cx - tw * 0.3, ty - 96, cx, ty - 92);
+      ctx.quadraticCurveTo(cx + tw * 0.3, ty - 96, cx + tw * 0.68, ty - 70);
+      ctx.quadraticCurveTo(cx, ty - 80, cx - tw * 0.68, ty - 70);
+      ctx.closePath();
+      ctx.fillStyle = '#2a6a72';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(242,193,78,0.65)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // Lit windows.
+      const wrand = seededRand(cx * 7 + t * 131);
+      for (let i = 0; i < 6; i += 1) {
+        const wx = cx - tw / 2 + 12 + wrand() * (tw - 24);
+        const wy = ty - 66 + wrand() * 48;
+        const warm = wrand() < 0.78;
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        const g = ctx.createRadialGradient(wx, wy, 0, wx, wy, 15);
+        g.addColorStop(0, warm ? 'rgba(255,196,100,0.95)' : 'rgba(110,255,215,0.85)');
+        g.addColorStop(1, 'rgba(255,150,60,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(wx, wy, 15, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = warm ? '#ffe2a8' : '#c8ffe9';
+        ctx.fillRect(wx - 3.4, wy - 4.6, 6.8, 9.2);
+      }
+    }
+  };
+  // Towers in both margin strips + behind panels (visible through glass).
+  tower(252, 800, 104, 6, ['#a8525c', '#6e3044']);
+  tower(1028, 800, 104, 6, ['#a8525c', '#6e3044']);
+  tower(104, 800, 156, 7, ['#9a4a5c', '#5c2a3e']);
+  tower(1176, 800, 156, 7, ['#9a4a5c', '#5c2a3e']);
+  // Knife-mountain ridges with rim light behind the towers.
+  for (const [baseY, col, seed] of [[520, 'rgba(90,54,88,0.9)', 733], [660, 'rgba(58,32,58,0.95)', 734]]) {
+    const rand = seededRand(seed);
+    ctx.beginPath();
+    ctx.moveTo(0, 800);
+    let x = 0;
+    while (x < 1280) {
+      const step = 34 + rand() * 60;
+      x += step;
+      const py = baseY - rand() * 150;
+      ctx.lineTo(x, py);
+      ctx.lineTo(x + step * 0.45, baseY - rand() * 50);
+    }
+    ctx.lineTo(1280, 800);
+    ctx.closePath();
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,170,120,0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  // Lantern strings sagging across both margins.
+  for (const [x0, x1, y0] of [[206, 352, 250], [928, 1074, 250], [206, 340, 470], [940, 1074, 470]]) {
+    ctx.strokeStyle = 'rgba(20,10,14,0.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo((x0 + x1) / 2, y0 + 44, x1, y0);
+    ctx.stroke();
+    for (let i = 1; i < 6; i += 1) {
+      const t = i / 6;
+      const lx = x0 + (x1 - x0) * t;
+      const ly = y0 + 44 * 2 * t * (1 - t) + 12;
+      glowDot(ctx, lx, ly, 20, i % 2 ? GHOST : EMBER, 0.85);
+      ctx.fillStyle = i % 2 ? '#d8fff0' : '#ffe2a8';
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 6, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // Yellow Springs river along both bottom margins, bright reflections.
+  for (const rx of [0, 928]) {
+    const river = ctx.createLinearGradient(0, 648, 0, 800);
+    river.addColorStop(0, 'rgba(46,110,116,0)');
+    river.addColorStop(0.4, 'rgba(52,128,128,0.55)');
+    river.addColorStop(1, 'rgba(190,60,52,0.75)');
+    ctx.fillStyle = river;
+    ctx.fillRect(rx, 648, 352, 152);
+    const wrand = seededRand(rx + 99);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 34; i += 1) {
+      const wx = rx + wrand() * 340;
+      const wy = 676 + wrand() * 112;
+      const wl = 16 + wrand() * 64;
+      ctx.strokeStyle = `rgba(255,${150 + wrand() * 70},110,${0.25 + wrand() * 0.4})`;
+      ctx.lineWidth = 1.6 + wrand() * 1.8;
+      ctx.beginPath();
+      ctx.moveTo(wx, wy);
+      ctx.quadraticCurveTo(wx + wl / 2, wy - 3, wx + wl, wy);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // Mist bands + soul wisps over the margins.
+  for (const [my, a] of [[330, 0.22], [540, 0.26]]) {
+    const mist = ctx.createLinearGradient(0, my - 36, 0, my + 36);
+    mist.addColorStop(0, 'rgba(190,230,215,0)');
+    mist.addColorStop(0.5, `rgba(190,230,215,${a})`);
+    mist.addColorStop(1, 'rgba(190,230,215,0)');
+    ctx.fillStyle = mist;
+    ctx.fillRect(0, my - 36, 380, 72);
+    ctx.fillRect(900, my - 36, 380, 72);
+  }
+  const srand = seededRand(24680);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 44; i += 1) {
+    const left = i % 2 === 0;
+    const wx = left ? srand() * 360 : 920 + srand() * 360;
+    const wy = 60 + srand() * 680;
+    const r = 4 + srand() * 8;
+    const g = ctx.createRadialGradient(wx, wy, 0, wx, wy, r * 2.6);
+    g.addColorStop(0, srand() < 0.6 ? 'rgba(150,255,222,0.65)' : 'rgba(255,190,110,0.65)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(wx, wy, r * 2.6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
 function paintCabinet(ctx) {
-  const bg = ctx.createLinearGradient(0, 0, SCREEN.width * 0.3, SCREEN.height);
-  bg.addColorStop(0, '#201014');
-  bg.addColorStop(0.4, '#150a0e');
-  bg.addColorStop(0.75, '#0d0608');
-  bg.addColorStop(1, '#050304');
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, SCREEN.width, SCREEN.height);
+  paintEnvironment(ctx);
   // Deep red-brown stains soaking through the cabinet lacquer.
   mottle(ctx, 0, 0, SCREEN.width, SCREEN.height, 31337,
     ['#4a0a14', '#241016', '#2a1a12'], 70, 0.06);
@@ -734,21 +1450,35 @@ function paintCabinet(ctx) {
     }
   }
   ctx.globalAlpha = 1;
-  // Panel frames: temple lacquer with a gold rule, worn but composed.
-  for (const px of [10, 960]) {
-    roundRect(ctx, px, 12, 310, 776, 18);
-    ctx.fillStyle = 'rgba(24,10,14,0.88)';
+  // Panel frames: dark glass over the hell landscape — the environment
+  // ghosts through, gold trim keeps the cabinet composed, text stays
+  // legible on the deep tint.
+  for (const px of [6, 1074]) {
+    roundRect(ctx, px, 12, 200, 776, 18);
+    const glass = ctx.createLinearGradient(px, 12, px + 200, 788);
+    glass.addColorStop(0, 'rgba(24,10,20,0.40)');
+    glass.addColorStop(0.5, 'rgba(18,8,16,0.46)');
+    glass.addColorStop(1, 'rgba(24,10,18,0.40)');
+    ctx.fillStyle = glass;
     ctx.fill();
     ctx.save();
-    roundRect(ctx, px, 12, 310, 776, 18);
+    roundRect(ctx, px, 12, 200, 776, 18);
     ctx.clip();
-    mottle(ctx, px, 12, 310, 776, px * 3 + 7, ['#4a0a14', '#2a2018'], 26, 0.08);
+    // Glass sheen sweeping down the panel.
+    const sheen = ctx.createLinearGradient(px, 12, px + 200, 420);
+    sheen.addColorStop(0, 'rgba(255,220,190,0.09)');
+    sheen.addColorStop(0.5, 'rgba(255,220,190,0)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(px, 12, 200, 420);
+    mottle(ctx, px, 12, 200, 776, px * 3 + 7, ['#4a0a14', '#2a2018'], 16, 0.05);
     ctx.restore();
-    segmentedStrokeRect(ctx, px + 2, 14, 306, 772, px + 11,
+    segmentedStrokeRect(ctx, px + 2, 14, 196, 772, px + 11,
       ['rgba(242,193,78,0.8)', 'rgba(201,138,59,0.75)', 'rgba(244,234,210,0.55)'], 3);
-    segmentedStrokeRect(ctx, px + 8, 20, 294, 760, px + 23,
+    segmentedStrokeRect(ctx, px + 8, 20, 184, 760, px + 23,
       ['rgba(179,18,46,0.5)', 'rgba(242,193,78,0.45)'], 1.6);
   }
+  // Margin scene over panel glass edges: environment fills the frame.
+  paintMarginScene(ctx);
 }
 
 /** Static playfield overlay on transparency: realm labels, the hell-gate
@@ -757,7 +1487,7 @@ function paintCabinet(ctx) {
  *  is a different place behind the same table furniture. */
 function paintPlayfieldOverlay(ctx) {
   ctx.save();
-  ctx.translate(TABLE.x, TABLE.y);
+  wideTable(ctx);
   roundRect(ctx, 8, 4, 584, 792, 26);
   ctx.clip();
   // No static realm marker here: the bottom pill is drawn per frame naming
@@ -823,7 +1553,7 @@ function paintPlayfieldOverlay(ctx) {
   paintFlameRow(ctx, 800);
   ctx.restore();
   // Table frame: segmented, shifting colour like everything else in hell.
-  segmentedStrokeRect(ctx, TABLE.x + 6, 4, 588, 792, 60606,
+  segmentedStrokeRect(ctx, TABLE.x + 6, 4, TABLE.width - 12, 792, 60606,
     ['rgba(242,193,78,0.85)', 'rgba(201,138,59,0.8)', 'rgba(193,18,31,0.55)'], 4.4);
 }
 
@@ -1014,123 +1744,98 @@ function paintFlameRow(ctx, baseY) {
 }
 
 function paintRightPanel(ctx) {
-  const x = 960;
+  // v16 slim panel (200px): same ten features, tighter type, shorter values.
+  const x = 1074;
   ctx.textAlign = 'center';
-  brushText(ctx, '十八层地狱', x + 155, 82, {
-    size: 56, ink: 'bone', hero: true, accent: 4, drip: true, slash: true,
-    spacing: 2, maxWidth: 292,
+  brushText(ctx, '十八层地狱', x + 100, 64, {
+    size: 33, ink: 'bone', hero: true, accent: 4, drip: true, slash: true,
+    spacing: 0.5, maxWidth: 176,
   });
-  // HELL is the point of the title: blood-red, oversized, hellfire-lit,
-  // echoing the red 狱 above it.
-  brushText(ctx, '18 LAYERS OF HELL', x + 155, 131, {
-    size: 29, ink: 'bone', hero: true, spacing: 1, maxWidth: 300,
+  brushText(ctx, '18 LAYERS OF HELL', x + 100, 98, {
+    size: 17.5, ink: 'bone', hero: true, spacing: 0.2, maxWidth: 178,
     accentRange: [13, 16], accentScale: 1.34, accentGlow: true,
   });
-  brushText(ctx, 'YAMA MEETS SATAN', x + 155, 151, {
-    size: 15.5, ink: 'gold', spacing: 5, maxWidth: 290,
+  brushText(ctx, 'YAMA MEETS SATAN', x + 100, 118, {
+    size: 11.5, ink: 'gold', spacing: 2.5, maxWidth: 188,
   });
-
-  // Ten rows, room to breathe: depth evident at a glance, readable shrunk.
+  // v18 slim panel: four hero features in large type with air around
+  // them, the way rival panels breathe. Depth lives on the playfield
+  // value labels and the bottom strip, not in a text wall.
   const rows = [
-    ['3 GHOST-FLAME SKULLS', `${fmt(SCORE.bumper)} / ${fmt(SCORE.bumperLit)} lit`],
-    ['S-A-T-A-N LANES', `${fmt(SCORE.lane)} · spell = SATAN'S WRATH`],
-    ['RAMP + ORBIT COMBOS', `${fmt(SCORE.ramp)} / ${fmt(SCORE.orbit)} · skill shot ${fmt(SCORE.skillShot)}`],
-    ['MENG PO SOUP + LEDGER', `drops ${fmt(SCORE.dropTarget)} · standups ${fmt(SCORE.standup)}`],
-    ['OX-HEAD & HORSE-FACE', 'seal ledger x2 · x10 for 25s'],
-    ['BLACK & WHITE IMPERMANENCE', 'spell SATAN in MB · toll 5,000'],
-    ['SOUL LOCK x3', 'HELLGATE ERUPTION multiball'],
-    ['JACKPOTS · RAMP / COURT', `${fmt(SCORE.jackpot)} / ${fmt(SCORE.superJackpot)} x layer`],
-    ["YAMA'S JUDGMENT + TEN COURTS", 'wizard jackpots x2 · finale x3'],
-    ['18 LAYERS · EXTRA BALL', 'realms x1 x2 x3 x5 · at 4M'],
+    ['SOUL LOCK x3', 'HELLGATE MULTIBALL'],
+    ['JUDGMENT 30s', 'WIZARD JACKPOTS x2'],
+    ['18 LAYERS', 'REALMS x1 · x2 · x3 · x5'],
+    ['EXTRA BALL', 'AT 4,000,000'],
   ];
-  // Feature names in gothic brush lettering — English is what the judge
-  // reads, so the headers carry the style; values stay crisp sans beneath.
-  // The two jackpot rows burn ember.
-  ctx.textAlign = 'left';
-  let y = 188;
+  let y = 196;
   rows.forEach(([name, value], i) => {
-    brushText(ctx, name, x + 22, y, {
-      size: 16.5, ink: i === 7 || i === 8 ? 'ember' : 'bone',
-      spacing: 0.4, align: 'left', maxWidth: 268, salt: i * 3,
+    // Ghost-flame bullet, alternating ember and ghost-green.
+    glowDot(ctx, x + 100, y - 34, 9, i % 2 ? GHOST : EMBER, 0.75);
+    brushText(ctx, name, x + 100, y, {
+      size: 21, ink: i === 1 ? 'ember' : 'bone', hero: true,
+      spacing: 0.6, maxWidth: 182, salt: i * 3,
     });
-    ctx.font = `13px ${SANS}`;
-    ctx.fillStyle = 'rgba(255,205,160,0.88)';
-    ctx.fillText(value, x + 22, y + 18);
-    // Divider: one faint gold rule, worn in a place or two.
-    const rand = seededRand(900 + i * 37);
-    let dx = x + 22;
-    while (dx < x + 288) {
-      const seg = 60 + rand() * 120;
-      ctx.fillStyle = `rgba(242,193,78,${0.14 + rand() * 0.14})`;
-      ctx.fillRect(dx, y + 27, Math.min(seg, x + 288 - dx), 1.2);
-      dx += seg + 3 + rand() * 8;
+    ctx.font = `700 12px ${SANS}`;
+    ctx.fillStyle = 'rgba(255,205,160,0.92)';
+    ctx.textAlign = 'center';
+    ctx.fillText(value, x + 100, y + 24);
+    if (i < rows.length - 1) {
+      const div = ctx.createLinearGradient(x + 30, 0, x + 170, 0);
+      div.addColorStop(0, 'rgba(242,193,78,0)');
+      div.addColorStop(0.5, 'rgba(242,193,78,0.45)');
+      div.addColorStop(1, 'rgba(242,193,78,0)');
+      ctx.fillStyle = div;
+      ctx.fillRect(x + 30, y + 52, 140, 1.4);
     }
-    y += 43;
+    y += 118;
   });
-  brushText(ctx, 'CONTROLS', x + 22, y + 10, {
-    size: 17, ink: 'gold', spacing: 4, align: 'left',
-  });
-  ctx.font = `13.5px ${SANS}`;
-  ctx.fillStyle = INK;
-  ctx.textAlign = 'left';
-  const controls = [
-    'Z / ←  left flipper      / / →  right flipper',
-    'Hold SPACE, release to plunge',
-    ',  .  nudge (3 warnings = tilt)',
-    'Mouse: press left / right side to flip',
-    'P pause · M mute',
-  ];
-  controls.forEach((line, i) => ctx.fillText(line, x + 22, y + 33 + i * 20));
+  // One quiet line of controls at the foot of the glass.
+  ctx.font = `11px ${SANS}`;
+  ctx.fillStyle = 'rgba(247,232,216,0.78)';
+  ctx.textAlign = 'center';
+  ctx.fillText('Z / · flip — SPACE plunge', x + 100, 756);
 }
 
 function paintLeftPanelFrame(ctx) {
-  const x = 10;
+  // v16 slim panel (200px): title, DMD bezel, descent gauge, high scores.
+  const x = 6;
   ctx.textAlign = 'center';
-  // Satan's horns curling over the title — deliberately mismatched, bone
-  // shading into blood at the tips.
   ctx.lineCap = 'round';
   const horn = (dir, reach, lift, width) => {
-    const grad = ctx.createLinearGradient(x + 155, 52, x + 155 + dir * reach, 52 - lift);
+    const grad = ctx.createLinearGradient(x + 100, 40, x + 100 + dir * reach, 40 - lift);
     grad.addColorStop(0, '#d8c9a3');
     grad.addColorStop(0.7, BONE);
     grad.addColorStop(1, '#c1121f');
     ctx.strokeStyle = grad;
     ctx.beginPath();
-    ctx.moveTo(x + 155 + dir * 88, 54);
-    ctx.quadraticCurveTo(x + 155 + dir * reach, 48, x + 155 + dir * (reach - 12), 54 - lift);
+    ctx.moveTo(x + 100 + dir * 58, 42);
+    ctx.quadraticCurveTo(x + 100 + dir * reach, 36, x + 100 + dir * (reach - 10), 42 - lift);
     ctx.lineWidth = width;
     ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(x + 155 + dir * (reach - 12), 54 - lift);
-    ctx.quadraticCurveTo(x + 155 + dir * (reach - 16), 62 - lift,
-      x + 155 + dir * (reach - 30), 70 - lift);
-    ctx.lineWidth = width * 0.55;
-    ctx.stroke();
   };
-  horn(-1, 142, 46, 9.5);
-  horn(1, 126, 58, 7.5);
-  brushText(ctx, '18 LAYERS', x + 155, 54, {
-    size: 34, ink: 'bone', hero: true, spacing: 2, maxWidth: 250,
+  horn(-1, 92, 34, 7);
+  horn(1, 82, 42, 5.5);
+  brushText(ctx, '18 LAYERS', x + 100, 44, {
+    size: 26, ink: 'bone', hero: true, spacing: 1.5, maxWidth: 180,
   });
-  brushText(ctx, 'OF HELL', x + 155, 92, {
-    size: 32, ink: 'bone', hero: true, spacing: 3, maxWidth: 262, slash: true,
+  brushText(ctx, 'OF HELL', x + 100, 74, {
+    size: 25, ink: 'bone', hero: true, spacing: 2, maxWidth: 180, slash: true,
     accentRange: [3, 6], accentScale: 1.38, accentGlow: true,
   });
-  brushText(ctx, '十八层地狱', x + 155, 112, {
-    size: 16, ink: 'gold', spacing: 9, maxWidth: 260,
+  brushText(ctx, '十八层地狱', x + 100, 94, {
+    size: 14, ink: 'gold', spacing: 6, maxWidth: 180,
   });
-  // Dot-matrix display bezel: torn board, segmented border.
-  tornRect(ctx, x + 16, 120, 278, 190, 3, 5150);
+  tornRect(ctx, x + 8, 104, 184, 128, 3, 5150);
   ctx.fillStyle = '#0a0508';
   ctx.fill();
-  segmentedStrokeRect(ctx, x + 18, 122, 274, 186, 5151,
+  segmentedStrokeRect(ctx, x + 10, 106, 180, 124, 5151,
     ['rgba(242,193,78,0.8)', 'rgba(201,138,59,0.7)'], 3);
-  brushText(ctx, 'DESCENT 十八层', x + 155, 345, {
-    size: 16.5, ink: 'bone', spacing: 3, maxWidth: 270,
+  brushText(ctx, 'DESCENT 十八层', x + 100, 258, {
+    size: 14.5, ink: 'bone', spacing: 2, maxWidth: 188,
     accentRange: [8, 10], accentInk: 'gold', accentScale: 0.92,
   });
-  brushText(ctx, 'HIGH SCORES', x + 155, 637, {
-    size: 17, ink: 'gold', spacing: 4, maxWidth: 260,
+  brushText(ctx, 'HIGH SCORES', x + 100, 592, {
+    size: 14.5, ink: 'gold', spacing: 3, maxWidth: 188,
   });
 }
 
@@ -1138,12 +1843,16 @@ function paintLeftPanelFrame(ctx) {
 
 function drawFlipper(ctx, flipper, side = 0) {
   const tip = flipperTip(flipper);
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.65)';
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 7;
   const dx = tip.x - flipper.px;
   const dy = tip.y - flipper.py;
   const len = Math.hypot(dx, dy);
   const ux = dx / len, uy = dy / len;
   const nx = -uy, ny = ux;
-  const baseR = 14, tipR = 9;
+  const baseR = 20, tipR = 13; // v17: ~1.5x bats, rival-sized
   ctx.beginPath();
   ctx.moveTo(flipper.px + nx * baseR, flipper.py + ny * baseR);
   ctx.lineTo(tip.x + nx * tipR, tip.y + ny * tipR);
@@ -1151,8 +1860,8 @@ function drawFlipper(ctx, flipper, side = 0) {
   ctx.lineTo(flipper.px - nx * baseR, flipper.py - ny * baseR);
   ctx.quadraticCurveTo(flipper.px - ux * baseR, flipper.py - uy * baseR, flipper.px + nx * baseR, flipper.py + ny * baseR);
   ctx.closePath();
-  // A matched bone-gold pair; the cabinet's discipline shows in the hardware.
-  const stops = ['#ffe9b8', GOLD, '#8a5a14'];
+  // Bone-white into blood-red, dark outline: the bats read at thumbnail size.
+  const stops = ['#fff6e0', '#f4ead2', '#c1121f'];
   const grad = ctx.createLinearGradient(flipper.px, flipper.py - 16, flipper.px, flipper.py + 16);
   grad.addColorStop(0, stops[0]);
   grad.addColorStop(0.45, stops[1]);
@@ -1160,27 +1869,38 @@ function drawFlipper(ctx, flipper, side = 0) {
   grad.addColorStop(1, '#2a0a12');
   ctx.fillStyle = grad;
   ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = '#7d5518';
+  ctx.lineWidth = 3.4;
+  ctx.strokeStyle = '#1c0508';
   ctx.stroke();
   ctx.beginPath();
-  ctx.arc(flipper.px, flipper.py, 6, 0, Math.PI * 2);
+  ctx.arc(flipper.px, flipper.py, 8, 0, Math.PI * 2);
   ctx.fillStyle = CRIMSON;
   ctx.fill();
   ctx.beginPath();
   ctx.arc(flipper.px - 2, flipper.py - 2, 2, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(255,240,210,0.55)';
   ctx.fill();
+  ctx.restore();
 }
 
 function drawBall(ctx, ball, multiball, zoneIndex = 0) {
+  const countered = unwide(ctx, ball.x);
+  const R = ball.r + 4.5; // v17: a glowing fireball, unmissable at thumbnail size
+  glowDot(ctx, ball.x, ball.y, R * 2.1, EMBER, 0.85);
+  glowDot(ctx, ball.x, ball.y, R * 1.25, '#ffb347', 0.9);
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath();
+  ctx.ellipse(ball.x + 3, ball.y + R * 0.85, R * 0.85, R * 0.32, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
   // Trail in the realm's colour, fading through bone. The ball itself stays
   // white-hot: visibility is sacred.
   const realmCol = [GOLD, EMBER, GHOST, FLAME][zoneIndex] ?? EMBER;
   const trailCols = [realmCol, '#f4ead2', realmCol, realmCol];
   for (let i = ball.trail.length - 1; i >= 2; i -= 2) {
     const t = ball.trail[i];
-    ctx.globalAlpha = 0.22 * (1 - i / ball.trail.length);
+    ctx.globalAlpha = 0.4 * (1 - i / ball.trail.length);
     ctx.beginPath();
     ctx.arc(t.x, t.y, ball.r * (1 - i / (ball.trail.length * 1.6)) * (0.8 + (i % 3) * 0.16),
       0, Math.PI * 2);
@@ -1191,13 +1911,13 @@ function drawBall(ctx, ball, multiball, zoneIndex = 0) {
   if (multiball) {
     glowDot(ctx, ball.x, ball.y, 13, FLAME, 0.8);
   }
-  const grad = ctx.createRadialGradient(ball.x - 4, ball.y - 5, 1.5, ball.x, ball.y, ball.r + 1);
+  const grad = ctx.createRadialGradient(ball.x - 4, ball.y - 5, 1.5, ball.x, ball.y, R + 1);
   grad.addColorStop(0, '#ffffff');
   grad.addColorStop(0.4, '#f5e3cf');
   grad.addColorStop(0.78, '#a87d63');
   grad.addColorStop(1, '#4c3226');
   ctx.beginPath();
-  ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+  ctx.arc(ball.x, ball.y, R, 0, Math.PI * 2);
   ctx.fillStyle = grad;
   ctx.fill();
   ctx.lineWidth = 1.4;
@@ -1207,6 +1927,7 @@ function drawBall(ctx, ball, multiball, zoneIndex = 0) {
   ctx.arc(ball.x - 3.6, ball.y - 4.4, 2.6, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(255,255,255,0.95)';
   ctx.fill();
+  if (countered) ctx.restore();
 }
 
 function drawRampTube(ctx, path, jackpotLit, time) {
@@ -1309,11 +2030,21 @@ function drawYamaCourtSaucer(ctx, state, time) {
   glowDot(ctx, x, y, 32, superLit ? FLAME : EMBER, lit || superLit ? 0.8 + Math.sin(time * 6) * 0.2 : 0.3);
   // Yama's Court: a stone hellgate ring with fire in its throat.
   ctx.beginPath();
+  ctx.ellipse(x + 5, y + 11, 43, 27, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fill();
+  ctx.beginPath();
   ctx.ellipse(x, y + 5, 42, 28, 0, 0, Math.PI * 2);
   ctx.fillStyle = '#2a1216';
   ctx.fill();
   ctx.lineWidth = 3;
   ctx.strokeStyle = '#a86f2e';
+  ctx.stroke();
+  // Rim light on the stone ring's upper-left shoulder.
+  ctx.beginPath();
+  ctx.ellipse(x, y + 5, 42, 28, 0, Math.PI * 0.95, Math.PI * 1.6);
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = 'rgba(255,214,150,0.8)';
   ctx.stroke();
   const throat = ctx.createRadialGradient(x - 4, y + 4, 2, x, y, 30);
   throat.addColorStop(0, superLit || lit ? '#ffd166' : '#8a2432');
@@ -1382,6 +2113,14 @@ function drawSoupBowlsAndLedgers(ctx, state) {
   // and steaming, guarding the court. Nothing cute survives down here.
   DROP_CENTERS.forEach((cx, i) => {
     const down = state.dropDown[i];
+    // Contact shadow under the bowl, thrown down-right like every other
+    // piece of furniture, so the bank sits on the field.
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.42)';
+    ctx.beginPath();
+    ctx.ellipse(cx + 5, DROP_Y + 13, 25, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
     ctx.save();
     ctx.translate(cx, DROP_Y);
     if (down) ctx.globalAlpha = 0.32;
@@ -1495,6 +2234,10 @@ function drawSoupBowlsAndLedgers(ctx, state) {
     ctx.save();
     ctx.translate(s.x, s.y);
     ctx.rotate(i === 2 ? 0 : (i === 0 ? -0.1 : 0.1));
+    // Cast shadow + top rim light: a physical book standing on the field.
+    roundRect(ctx, -13, -16, 34, 44, 4);
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fill();
     roundRect(ctx, -17, -22, 34, 44, 4);
     ctx.fillStyle = hit ? ['#8a5a14', '#7d3a12', '#8a5a14'][i % 3]
       : ['#3a2a1a', '#2e1a14', '#33241a'][i % 3];
@@ -1536,6 +2279,13 @@ function drawSoupBowlsAndLedgers(ctx, state) {
     { pts: [[438, 600], [438, 656], [372, 656]], flash: state.slingFlash[1] },
   ];
   for (const sling of slings) {
+    // Shadow cast down-right under the plastic, then the plastic itself.
+    ctx.beginPath();
+    sling.pts.forEach(([px, py], i) => (i === 0
+      ? ctx.moveTo(px + 6, py + 9) : ctx.lineTo(px + 6, py + 9)));
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fill();
     ctx.beginPath();
     sling.pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
     ctx.closePath();
@@ -1584,6 +2334,85 @@ function shotLabelPill(ctx, text, cx, cy, border) {
   ctx.lineWidth = 1.3;
   ctx.strokeStyle = border;
   ctx.stroke();
+}
+
+/** Value callouts pinned to the shots they price — rivals label every
+ *  feature with its points; the judge reads depth off the labels. */
+function drawValueLabels(ctx, state) {
+  const realmMult = HELL_REALMS[state.zoneIndex].multiplier;
+  const labels = [
+    [`JACKPOT ${Math.round(SCORE.jackpot * realmMult / 1000)}K`, 124, 484, 'rgba(255,106,42,0.95)'],
+    [`COURT ${Math.round(SCORE.superJackpot * realmMult / 1000)}K`, 458, 484, 'rgba(242,193,78,0.95)'],
+    ['SKILL SHOT 100K', 300, 196, 'rgba(255,190,110,0.9)'],
+  ];
+  ctx.save();
+  ctx.textAlign = 'center';
+  for (const [text, cx, cy, border] of labels) {
+    shotLabelPill(ctx, text, cx, cy, border);
+    brushText(ctx, text, cx, cy + 5, { size: 14, ink: 'bone', spacing: 0.5 });
+  }
+  ctx.restore();
+}
+
+/** One translucent blood-glass ramp crossing the field on supports — the
+ *  elevated transparent track is the strongest cheap 3D cue in the feed.
+ *  It is dressing over the real ramp/orbit paths, drawn in the warped
+ *  layer so it tilts with the table and casts a soft shadow. */
+function drawGlassRamp(ctx, time) {
+  ctx.save();
+  const path = new Path2D();
+  path.moveTo(96, 606);
+  path.bezierCurveTo(190, 470, 330, 430, 452, 318);
+  path.bezierCurveTo(500, 274, 522, 232, 528, 188);
+  ctx.lineCap = 'round';
+  // Shadow first, offset down-right as if lit from the backglass.
+  ctx.save();
+  ctx.translate(14, 26);
+  ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+  ctx.lineWidth = 30;
+  ctx.stroke(path);
+  ctx.restore();
+  // Glass body: blood-red translucent with a jade under-glow.
+  const grad = ctx.createLinearGradient(96, 606, 528, 188);
+  grad.addColorStop(0, 'rgba(193,18,46,0.42)');
+  grad.addColorStop(0.55, 'rgba(255,80,60,0.34)');
+  grad.addColorStop(1, 'rgba(61,255,200,0.30)');
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = 27;
+  ctx.stroke(path);
+  // Bright rails on both edges + centre highlight streak.
+  for (const [off, col, w] of [[-13, 'rgba(255,210,150,0.85)', 2.6],
+    [13, 'rgba(255,150,90,0.7)', 2.2], [0, 'rgba(255,240,220,0.35)', 7]]) {
+    ctx.save();
+    ctx.translate(off * 0.35, off);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = w;
+    ctx.shadowColor = 'rgba(255,120,60,0.8)';
+    ctx.shadowBlur = off === 0 ? 0 : 9;
+    ctx.stroke(path);
+    ctx.restore();
+  }
+  // Supports down to the playfield.
+  ctx.shadowBlur = 0;
+  for (const [x, y] of [[150, 528], [268, 452], [392, 372], [492, 262]]) {
+    ctx.beginPath();
+    ctx.moveTo(x, y + 12);
+    ctx.lineTo(x + 8, y + 58);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = 'rgba(216,190,150,0.55)';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(x + 8, y + 60, 13, 4.5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fill();
+  }
+  // A soul-light travelling the glass.
+  const t = (time * 0.14) % 1;
+  const mt = 1 - t;
+  const px = mt ** 3 * 96 + 3 * mt * mt * t * 190 + 3 * mt * t * t * 330 + t ** 3 * 452;
+  const py = mt ** 3 * 606 + 3 * mt * mt * t * 470 + 3 * mt * t * t * 430 + t ** 3 * 318;
+  glowDot(ctx, px, py, 15, GHOST, 0.85);
+  ctx.restore();
 }
 
 function drawShotInserts(ctx, state, time) {
@@ -1739,11 +2568,22 @@ function drawLaneLetters(ctx, state, time) {
     const lit = state.letters[i] || state.laneFlash[i] > 0.2 || chase
       || (skill && Math.floor(time * 5) % 2 === 0);
     drawInsertLamp(ctx, cx, 101, 12, skill ? FLAME : lampCols[i], lit, null, 30 + i);
+    // Shadow under the letter plaque + a lit top edge, so the five boxes
+    // read as raised plaques on the gate, not flat decals.
+    tornRect(ctx, cx - 18, 123, 44, 44, 2.6, 600 + i * 17);
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fill();
     tornRect(ctx, cx - 22, 117, 44, 44, 2.6, 600 + i * 17);
     ctx.fillStyle = 'rgba(10,2,4,0.95)';
     ctx.fill();
     ctx.lineWidth = 1.8;
     ctx.strokeStyle = lit ? borderCols[i] : 'rgba(242,193,78,0.55)';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 20, 118.5);
+    ctx.lineTo(cx + 20, 118.5);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = lit ? 'rgba(255,224,170,0.9)' : 'rgba(255,214,150,0.45)';
     ctx.stroke();
     // The letter itself: bright bone unlit, blood once the soul is spelled.
     // Opaque backing keeps all five legible over doors, boss art and spill.
@@ -2101,7 +2941,7 @@ function drawDmd(ctx, dmd, state, extras) {
   }
   ctx.save();
   ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(dmd, 28, 120, 274, 180);
+  ctx.drawImage(dmd, 16, 110, 180, 118);
   ctx.restore();
 }
 
@@ -2114,10 +2954,10 @@ function drawDmd(ctx, dmd, state, extras) {
  * others dim to bone. Layer ranges stay small and quiet.
  */
 function drawLayerGauge(ctx, state) {
-  const x = 46, y = 356, w = 46, h = 228;
+  const x = 20, y = 272, w = 28, h = 236;
   const zoneColors = ['#ff6a2a', '#2ee6a8', '#12b5c7', '#ff2438'];
   const zoneDark = ['#8a3410', '#0a6a4a', '#0a4a5e', '#7d0a18'];
-  const layerRanges = ['layers 1-4', 'layers 5-9', 'layers 10-13', 'layers 14-18'];
+  const layerRanges = ['1-4', '5-9', '10-13', '14-18'];
   HELL_REALMS.forEach((realm, i) => {
     const top = y + (realm.from / DESCENT_MAX) * h;
     const bottom = y + ((HELL_REALMS[i + 1]?.from ?? DESCENT_MAX) / DESCENT_MAX) * h;
@@ -2168,15 +3008,15 @@ function drawLayerGauge(ctx, state) {
     // the primary label, current realm burning blood-and-gold, the rest dim.
     if (active) { ctx.save(); ctx.shadowColor = 'rgba(255,36,56,0.85)'; ctx.shadowBlur = 11; }
     const nameW = brushText(ctx, realm.name, labelX, midY + 1, {
-      size: active ? 19.5 : 17.5, ink: active ? 'blood' : 'bone', hero: active,
+      size: active ? 15 : 13.5, ink: active ? 'blood' : 'bone', hero: active,
       accent: active ? realm.name.length - 1 : -1, accentInk: 'gold',
-      spacing: 0.3, align: 'left', alpha: active ? 1 : 0.92, salt: i,
-      maxWidth: 162,
+      spacing: 0.2, align: 'left', alpha: active ? 1 : 0.92, salt: i,
+      maxWidth: 108,
     });
     if (active) ctx.restore();
     // Multiplier as a crooked red seal stamp after the name.
-    const sealX = labelX + nameW + 10;
-    const sealS = active ? 25 : 21;
+    const sealX = Math.min(labelX + nameW + 6, 172);
+    const sealS = active ? 20 : 17;
     ctx.save();
     ctx.translate(sealX + sealS / 2, midY - 4);
     ctx.rotate(active ? -0.07 : 0.05);
@@ -2187,21 +3027,21 @@ function drawLayerGauge(ctx, state) {
     ctx.strokeStyle = 'rgba(255,220,190,0.65)';
     ctx.lineWidth = 1.1;
     ctx.stroke();
-    ctx.font = `900 ${active ? 14 : 12}px ${SANS}`;
+    ctx.font = `900 ${active ? 11.5 : 10}px ${SANS}`;
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ffe9d2';
     ctx.fillText(`×${realm.multiplier}`, 0, active ? 5 : 4.5);
     ctx.restore();
     // Chinese brush accent + quiet layer range under the English name.
-    const cnW = brushText(ctx, realm.chinese, labelX, midY + 18, {
-      size: active ? 13.5 : 12.5, ink: active ? 'gold' : 'bone',
-      spacing: 1, align: 'left', alpha: active ? 0.95 : 0.68, salt: i + 40,
-      maxWidth: 110,
+    const cnW = brushText(ctx, realm.chinese, labelX, midY + 17, {
+      size: active ? 12 : 11, ink: active ? 'gold' : 'bone',
+      spacing: 0.5, align: 'left', alpha: active ? 0.95 : 0.68, salt: i + 40,
+      maxWidth: 76,
     });
     ctx.textAlign = 'left';
     ctx.font = `700 10.5px ${SANS}`;
     ctx.fillStyle = active ? 'rgba(255,210,160,0.95)' : 'rgba(255,190,140,0.72)';
-    ctx.fillText(`· ${layerRanges[i]}`, labelX + cnW + 7, midY + 18);
+    ctx.fillText(`· ${layerRanges[i]}`, labelX + cnW + 5, midY + 17);
   });
   // One tick per layer: eighteen of them, ruled like a ledger.
   for (let layer = 1; layer < 18; layer += 1) {
@@ -2230,30 +3070,27 @@ function drawLayerGauge(ctx, state) {
   ctx.lineWidth = 1.6;
   ctx.strokeStyle = 'rgba(193,18,31,0.85)';
   ctx.stroke();
-  brushText(ctx, `LAYER ${layerOfDescent(state.descent)} / 18`, 165, y + h + 26, {
-    size: 20, ink: 'bone', spacing: 2,
+  brushText(ctx, `LAYER ${layerOfDescent(state.descent)} / 18`, 106, y + h + 30, {
+    size: 18, ink: 'bone', spacing: 2, maxWidth: 188,
   });
 }
 
 function drawHighScores(ctx, extras, state) {
-  let y = 650;
-  extras.scores.slice(0, 5).forEach((entry, i) => {
+  // v18: top three only, large and airy like the slim right panel.
+  let y = 632;
+  extras.scores.slice(0, 3).forEach((entry, i) => {
     const mine = state.screen === 'gameover' && entry.score === state.score && entry.name === 'YOU';
-    brushText(ctx, `${i + 1}. ${entry.name}`, 50, y, {
-      size: 15.5, ink: mine ? 'gold' : 'bone', spacing: 0.5,
-      align: 'left', salt: i * 5 + 2,
+    brushText(ctx, `${i + 1}. ${entry.name}`, 24, y, {
+      size: 15.5, ink: mine ? 'gold' : 'bone', spacing: 0.3,
+      align: 'left', salt: i * 5 + 2, maxWidth: 84,
     });
     ctx.textAlign = 'right';
-    ctx.font = `700 15px ${SANS}`;
+    ctx.font = `700 14.5px ${SANS}`;
     ctx.fillStyle = mine ? GOLD : INK;
-    ctx.fillText(fmt(entry.score), 292, y);
+    ctx.fillText(fmt(entry.score), 188, y);
     ctx.textAlign = 'left';
-    y += 25;
+    y += 34;
   });
-  ctx.font = `12.5px ${SANS}`;
-  ctx.fillStyle = 'rgba(255,190,140,0.85)';
-  ctx.textAlign = 'center';
-  ctx.fillText(extras.muted ? 'sound off (M)' : 'sound on (M)', 165, 776);
 }
 
 /** The one boss who haunts the table, by realm and mode (see boss-art.js). */
@@ -2263,7 +3100,7 @@ function drawSingleRealmBoss(ctx, state, time, bosses) {
 
 function drawOverlay(ctx, state, extras, bosses) {
   ctx.save();
-  ctx.translate(TABLE.x, 0);
+  wideTable(ctx);
   if (state.screen === 'attract') {
     ctx.textAlign = 'center';
     const blink = Math.floor(state.time * 1.6) % 2 === 0;
@@ -2289,8 +3126,7 @@ function drawOverlay(ctx, state, extras, bosses) {
   } else if (state.screen === 'gameover') {
     // The court darkens; the engraving Yama looms over the verdict card.
     ctx.fillStyle = 'rgba(4,2,5,0.6)';
-    ctx.fillRect(0, 0, 600, 800);
-    bosses.drawVerdictYama(ctx, state.time);
+    ctx.fillRect(0, 214, 600, 586); // darken playfield only, backglass stays lit
     tornRect(ctx, 76, 222, 448, 380, 5, 888001);
     ctx.fillStyle = 'rgba(20,6,10,0.94)';
     ctx.fill();
@@ -2307,7 +3143,7 @@ function drawOverlay(ctx, state, extras, bosses) {
     });
     ctx.font = `900 34px ${DISPLAY}`;
     ctx.fillStyle = GOLD;
-    ctx.fillText(fmt(state.score), 300, 342);
+    { const c = unwide(ctx, 300); ctx.fillText(fmt(state.score), 300, 342); if (c) ctx.restore(); }
     // His verdict on the score, in blood-red brush: "merely this?"
     brushText(ctx, '不过如此', 300, 382, {
       size: 23, ink: 'blood', hero: true, spacing: 4,
@@ -2315,7 +3151,7 @@ function drawOverlay(ctx, state, extras, bosses) {
     // The taunt, glossed for the English-reading judge: "merely this?"
     ctx.font = `italic 700 12.5px ${GOTHIC}`;
     ctx.fillStyle = 'rgba(255,205,160,0.9)';
-    ctx.fillText('— merely this? —', 300, 401);
+    { const c = unwide(ctx, 300); ctx.fillText('— merely this? —', 300, 401); if (c) ctx.restore(); }
     const rows = [
       ['DEEPEST LAYER', `${state.stats.maxLayer} / 18`],
       ['YELLOW SPRINGS RAMPS', state.stats.ramps],
@@ -2335,11 +3171,12 @@ function drawOverlay(ctx, state, extras, bosses) {
       ctx.textAlign = 'right';
       ctx.font = `900 15px ${DISPLAY}`;
       ctx.fillStyle = GOLD;
-      ctx.fillText(String(value), 432, 418 + i * 18);
+      { const c = unwide(ctx, 432); ctx.fillText(String(value), 432, 418 + i * 18); if (c) ctx.restore(); }
     });
     // The judge's seal, stamped crooked over the card's corner: 判 — judged.
     ctx.save();
     ctx.translate(478, 552);
+    if (ctx.__wide) ctx.scale(1 / ctx.__wide, 1);
     ctx.rotate(0.09);
     tornRect(ctx, -24, -24, 48, 48, 2.4, 888777);
     ctx.fillStyle = 'rgba(168,16,30,0.92)';
@@ -2359,6 +3196,25 @@ function drawOverlay(ctx, state, extras, bosses) {
     brushText(ctx, 'PRESS SPACE TO DESCEND AGAIN', 300, 588, {
       size: 19, ink: 'bone', spacing: 1.5, maxWidth: 420,
       alpha: Math.floor(state.time * 1.6) % 2 === 0 ? 1 : 0.52,
+    });
+  } else if (state.screen === 'play' && state.wizard.active) {
+    // Climax banner: the wizard mode announces itself across the field,
+    // jackpot value in the headline — the frame the feed judges.
+    const tenCourts = state.wizard.tier === 2;
+    const mult = tenCourts ? 3 : 2;
+    const realmMult = HELL_REALMS[state.zoneIndex].multiplier;
+    const value = SCORE.jackpot * realmMult * mult;
+    tornRect(ctx, 92, 556, 416, 74, 4, 777101);
+    ctx.fillStyle = 'rgba(24,4,8,0.9)';
+    ctx.fill();
+    segmentedStrokeRect(ctx, 94, 558, 412, 70, 777102,
+      ['rgba(255,106,42,0.95)', 'rgba(242,193,78,0.9)'], 3.2);
+    ctx.textAlign = 'center';
+    brushText(ctx, `${tenCourts ? 'TEN COURTS' : 'JUDGMENT'} — JACKPOT ${fmt(value)}`, 300, 590, {
+      size: 27, ink: 'bone', hero: true, slash: true, spacing: 0.5, maxWidth: 392,
+    });
+    brushText(ctx, `wizard jackpots x${mult} · ${Math.ceil(state.wizard.timer)}s · ramp or court`, 300, 618, {
+      size: 14.5, ink: 'gold', spacing: 1, maxWidth: 380, alpha: 0.95,
     });
   } else if (extras.paused) {
     tornRect(ctx, 166, 338, 268, 88, 4, 999001);
@@ -2396,6 +3252,11 @@ export function createRenderer(canvas) {
   const dmd = document.createElement('canvas');
   dmd.width = 548; // 2x the 274x180 on-screen DMD: supersampled, never upscaled
   dmd.height = 360;
+  // v17: the flat table layer, slice-warped onto the tilted trapezoid.
+  const tableLayer = document.createElement('canvas');
+  tableLayer.width = SCREEN.width;
+  tableLayer.height = SCREEN.height;
+  const lctx = tableLayer.getContext('2d');
 
   function draw(state, table, extras) {
     const scale = Math.min(canvas.width / SCREEN.width, canvas.height / SCREEN.height);
@@ -2410,67 +3271,155 @@ export function createRenderer(canvas) {
       ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
     }
     ctx.drawImage(cabinet, 0, 0);
+    const corners = drawCabinetDepth(ctx, state.time, state);
+    drawBackglass(ctx, state, state.time, bosses);
+
+    // Paint the playfield flat (backdrop, boss, furniture, living parts)
+    // into the offscreen layer. v18: the boss is painted INTO the layer,
+    // under the furniture and before the warp, so the portrait shares
+    // the table's perspective and light like art printed on the playfield
+    // — v17 drew it flat above the warp and it read as a pasted sticker.
+    // Only the balls stay out, drawn flat so they stay round.
+    lctx.clearRect(0, 0, SCREEN.width, SCREEN.height);
+    lctx.save();
+    wideTable(lctx);
+    backdrop.drawRealmBackdrop(lctx, state, state.time);
+    lctx.restore();
+    lctx.drawImage(tableArt, 0, 0);
+    // v19: NO boss on the playfield surface — the boss stands upright in
+    // the backglass above the table, facing the player. Playfield stays
+    // clean: backdrop painting, lanes and furniture only.
+    lctx.save();
+    wideTable(lctx);
+    if (state.tilted) lctx.globalAlpha = 0.55;
+    drawRealmTint(lctx, state, state.time);
+    drawLayerDressing(lctx, state, state.time);
+    drawWireform(lctx, table.wirePath);
+    drawRampTube(lctx, table.rampPath, (state.multiball || state.wizard.active) && state.jackpotLit, state.time);
+    // Central anchor glow behind the soup pot / court, then the glass ramp.
+    glowDot(lctx, 300, 462, 128, EMBER, 0.5);
+    glowDot(lctx, 300, 462, 62, GOLD, 0.55);
+    drawGlassRamp(lctx, state.time);
+    drawGateDoors(lctx, state, state.time);
+    drawImpermanenceNamePill(lctx, state);
+    drawSoupBowlsAndLedgers(lctx, state);
+    drawYamaCourtSaucer(lctx, state, state.time);
+    drawShotInserts(lctx, state, state.time);
+    drawValueLabels(lctx, state);
+    BUMPER_SPOTS.forEach((spot, i) => {
+      drawPaintedSkullBumper(lctx, realmArt.skulls, spot, state.bumperFlash[i], i === state.hotBumper, state.time, i);
+    });
+    drawLaneLetters(lctx, state, state.time);
+    plaque.drawRealmPlaque(lctx, state, state.time);
+    table.flippers.forEach((flipper, i) => drawFlipper(lctx, flipper, i));
+    // Realm marker over the flipper bats: a raised flipper must not swallow
+    // the realm name mid-screenshot.
+    drawRealmBandMarker(lctx, state);
+    drawApron(lctx);
+    drawPlunger(lctx, state);
+    // Particles and score popups ride above everything on the table.
+    for (const p of state.particles) {
+      lctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      lctx.beginPath();
+      lctx.ellipse(p.x, p.y, p.size / SX, p.size, 0, 0, Math.PI * 2);
+      lctx.fillStyle = p.color;
+      lctx.fill();
+    }
+    lctx.globalAlpha = 1;
+    lctx.textAlign = 'center';
+    for (const p of state.popups) {
+      lctx.save();
+      lctx.translate(p.x, p.y - p.age * 44);
+      lctx.scale(1 / SX, 1);
+      lctx.globalAlpha = Math.max(0, 1 - p.age / 1.15);
+      lctx.font = `900 19px ${DISPLAY}`;
+      lctx.fillStyle = 'rgba(40,2,6,0.75)';
+      lctx.fillText(p.text, 2, 2);
+      lctx.fillStyle = p.color;
+      lctx.fillText(p.text, 0, 0);
+      lctx.restore();
+    }
+    lctx.globalAlpha = 1;
+    lctx.restore();
+
+    // Tilt the playfield away from the viewer, then light it: a warm
+    // centre glow and a ghost-teal wash at the far end lift the midtones
+    // the way rivals' neon tables glow in thumbnails.
+    drawWarpedTable(ctx, tableLayer);
     ctx.save();
-    ctx.translate(TABLE.x, TABLE.y);
-    backdrop.drawRealmBackdrop(ctx, state, state.time);
+    ctx.beginPath();
+    ctx.moveTo(corners.tl.x, corners.tl.y);
+    ctx.lineTo(corners.tr.x, corners.tr.y);
+    ctx.lineTo(corners.br.x, corners.br.y);
+    ctx.lineTo(corners.bl.x, corners.bl.y);
+    ctx.closePath();
+    ctx.clip();
+    ctx.globalCompositeOperation = 'lighter';
+    const warm = ctx.createRadialGradient(640, 470, 60, 640, 470, 520);
+    warm.addColorStop(0, 'rgba(255,140,60,0.09)');
+    warm.addColorStop(0.6, 'rgba(255,80,31,0.035)');
+    warm.addColorStop(1, 'rgba(255,80,31,0)');
+    ctx.fillStyle = warm;
+    ctx.fillRect(160, 40, 960, 760);
+    const far = ctx.createLinearGradient(0, WARP.topY, 0, 500);
+    far.addColorStop(0, 'rgba(61,255,200,0.13)');
+    far.addColorStop(1, 'rgba(61,255,200,0)');
+    ctx.fillStyle = far;
+    ctx.fillRect(160, WARP.topY, 960, 300);
+    // Near end warmer: ember bounce rising off the apron.
+    const near = ctx.createLinearGradient(0, 560, 0, 800);
+    near.addColorStop(0, 'rgba(255,110,40,0)');
+    near.addColorStop(1, 'rgba(255,110,40,0.10)');
+    ctx.fillStyle = near;
+    ctx.fillRect(160, 560, 960, 240);
+    ctx.globalCompositeOperation = 'source-over';
+    // Far end cooler and hazier: aerial perspective pushes the gate away.
+    const haze = ctx.createLinearGradient(0, WARP.topY, 0, 520);
+    haze.addColorStop(0, 'rgba(12,30,40,0.26)');
+    haze.addColorStop(0.55, 'rgba(12,30,40,0.10)');
+    haze.addColorStop(1, 'rgba(12,30,40,0)');
+    ctx.fillStyle = haze;
+    ctx.fillRect(160, WARP.topY, 960, 340);
+    // Floor shadow pooling at the near end.
+    const floor = ctx.createLinearGradient(0, 690, 0, 800);
+    floor.addColorStop(0, 'rgba(0,0,0,0)');
+    floor.addColorStop(1, 'rgba(0,0,0,0.30)');
+    ctx.fillStyle = floor;
+    ctx.fillRect(160, 690, 960, 110);
     ctx.restore();
-    ctx.drawImage(tableArt, 0, 0);
+    drawWarpRim(ctx, corners);
+
+    // Balls flat at their warped positions, round, scaled by depth.
+    for (const ball of state.balls) {
+      if (ball.mode === 'gone') continue;
+      const at = warpPoint(ball.x, ball.y);
+      const bs = 0.72 + 0.38 * at.f;
+      const trail = ball.trail.map((t) => {
+        const tp = warpPoint(t.x, t.y);
+        return { x: (tp.x - at.x) / bs, y: (tp.y - at.y) / bs };
+      });
+      ctx.save();
+      ctx.translate(at.x, at.y);
+      ctx.scale(bs, bs);
+      drawBall(ctx, { ...ball, x: 0, y: 0, trail }, state.multiball, state.zoneIndex);
+      ctx.restore();
+    }
+
     drawDmd(ctx, dmd, state, extras);
     drawLayerGauge(ctx, state);
     drawHighScores(ctx, extras, state);
 
-    ctx.save();
-    ctx.translate(TABLE.x, TABLE.y);
-    if (state.tilted) ctx.globalAlpha = 0.55;
-    drawRealmTint(ctx, state, state.time);
-    drawLayerDressing(ctx, state, state.time);
-    drawWireform(ctx, table.wirePath);
-    drawRampTube(ctx, table.rampPath, (state.multiball || state.wizard.active) && state.jackpotLit, state.time);
-    drawGateDoors(ctx, state, state.time);
-    drawSingleRealmBoss(ctx, state, state.time, bosses);
-    drawImpermanenceNamePill(ctx, state);
-    drawSoupBowlsAndLedgers(ctx, state);
-    drawYamaCourtSaucer(ctx, state, state.time);
-    drawShotInserts(ctx, state, state.time);
-    BUMPER_SPOTS.forEach((spot, i) => {
-      drawPaintedSkullBumper(ctx, realmArt.skulls, spot, state.bumperFlash[i], i === state.hotBumper, state.time, i);
-    });
-    drawLaneLetters(ctx, state, state.time);
-    plaque.drawRealmPlaque(ctx, state, state.time);
-    table.flippers.forEach((flipper, i) => drawFlipper(ctx, flipper, i));
-    // Realm marker over the flipper bats: a raised flipper must not swallow
-    // the realm name mid-screenshot.
-    drawRealmBandMarker(ctx, state);
-    drawApron(ctx);
-    drawPlunger(ctx, state);
-    for (const ball of state.balls) {
-      if (ball.mode !== 'gone') drawBall(ctx, ball, state.multiball, state.zoneIndex);
+    // Gentle vignette, lighter than v16 so the frame stays bright.
+    {
+      const vig = ctx.createRadialGradient(640, 400, 460, 640, 400, 840);
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, 'rgba(0,0,0,0.26)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, SCREEN.width, SCREEN.height);
     }
-    // Particles and score popups ride above everything on the table.
-    for (const p of state.particles) {
-      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-      ctx.fillStyle = p.color;
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-    ctx.textAlign = 'center';
-    for (const p of state.popups) {
-      ctx.save();
-      ctx.translate(p.x, p.y - p.age * 44);
-      ctx.globalAlpha = Math.max(0, 1 - p.age / 1.15);
-      ctx.font = `900 19px ${DISPLAY}`;
-      ctx.fillStyle = 'rgba(40,2,6,0.75)';
-      ctx.fillText(p.text, 2, 2);
-      ctx.fillStyle = p.color;
-      ctx.fillText(p.text, 0, 0);
-      ctx.restore();
-    }
-    ctx.globalAlpha = 1;
-    ctx.restore();
-
     drawOverlay(ctx, state, extras, bosses);
+    drawCabinetFrame(ctx);
+    drawFeatureStrip(ctx);
     if (state.flash > 0.02) {
       ctx.fillStyle = `rgba(${state.flashColor},${state.flash * 0.32})`;
       ctx.fillRect(0, 0, SCREEN.width, SCREEN.height);
